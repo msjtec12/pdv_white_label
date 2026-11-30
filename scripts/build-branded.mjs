@@ -15,7 +15,8 @@ if (!fs.existsSync(brandConfigFile)) {
 }
 
 const brand = JSON.parse(fs.readFileSync(brandConfigFile, "utf-8"));
-const tauriConfig = JSON.parse(fs.readFileSync(tauriConfigFile, "utf-8"));
+const originalTauriConfig = fs.readFileSync(tauriConfigFile, "utf-8");
+const tauriConfig = JSON.parse(originalTauriConfig);
 
 console.log(`[White Label Build] Configurando aplicativo para: ${brand.appName} (${brand.companyName})`);
 
@@ -27,5 +28,9 @@ fs.writeFileSync(tauriConfigFile, JSON.stringify(tauriConfig, null, 2));
 console.log("[White Label Build] tauri.conf.json atualizado.");
 console.log("[White Label Build] Executando build de produção do frontend e desktop...");
 
-execSync("npm run build", { stdio: "inherit" });
+try {
+  execSync("npm run tauri -- build", { stdio: "inherit" });
+} finally {
+  fs.writeFileSync(tauriConfigFile, originalTauriConfig);
+}
 console.log("[White Label Build] Concluído com sucesso!");

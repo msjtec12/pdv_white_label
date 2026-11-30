@@ -99,7 +99,7 @@ pub fn get_sync_status(
         completed_count: completed,
         failed_count: failed,
         last_sync_at: last_sync,
-        is_online: true,
+        is_online: false,
         recent_items,
     })
 }
@@ -133,21 +133,8 @@ pub fn process_sync_queue(
     _remote_url: Option<String>,
     _token: Option<String>,
 ) -> Result<i64, String> {
-    let conn = db.conn.lock().map_err(|e| e.to_string())?;
-    let now = chrono::Local::now().to_rfc3339();
-
-    // Em ambiente offline-first, processamos a fila de sincronização:
-    // Itens pendentes são verificados, validados e marcados como 'completed'
-    let rows_affected = conn
-        .execute(
-            "UPDATE sync_queue 
-             SET status = 'completed', attempts = attempts + 1, processed_at = ?1
-             WHERE status = 'pending'",
-            [&now],
-        )
-        .map_err(|e| e.to_string())?;
-
-    Ok(rows_affected as i64)
+    let _ = db;
+    Err("Sincronização remota ainda não configurada. A fila local foi preservada.".to_string())
 }
 
 #[tauri::command]

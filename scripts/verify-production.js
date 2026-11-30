@@ -34,9 +34,11 @@ function main() {
   runStep("Vitest Automated Unit & Integration Tests", "npm run test");
   runStep("Vite Production Bundle Build", "npm run build");
 
+  runStep("Rust check", "cargo check --manifest-path src-tauri/Cargo.toml");
+  runStep("Rust tests", "cargo test --manifest-path src-tauri/Cargo.toml");
   console.log("\n==================================================");
   console.log("✔ TODAS AS ETAPAS DE HOMOLOGAÇÃO PASSARAM COM SUCESSO!");
-  console.log("  O código fonte cumpre 100% dos requisitos de produção.");
+  console.log("  Verificações automatizadas aprovadas; homologação física ainda necessária.");
   console.log("==================================================\n");
 }
 

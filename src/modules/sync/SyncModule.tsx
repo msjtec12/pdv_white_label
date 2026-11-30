@@ -83,6 +83,7 @@ export const SyncModule: React.FC = () => {
           <Button
             variant="outline"
             onClick={handleClearCompleted}
+            disabled={true}
             className="gap-2 text-xs"
           >
             <Trash2 className="w-3.5 h-3.5" /> Limpar Concluídos
@@ -90,7 +91,7 @@ export const SyncModule: React.FC = () => {
 
           <Button
             onClick={handleProcessQueue}
-            disabled={isProcessing}
+            disabled={isProcessing || !syncStatus?.is_online}
             className="gap-2 font-bold shadow-md"
           >
             <RefreshCw className={`w-4 h-4 ${isProcessing ? "animate-spin" : ""}`} />
@@ -131,10 +132,10 @@ export const SyncModule: React.FC = () => {
             </div>
             <div className="text-xl font-extrabold text-emerald-600 mt-2 flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-              Online & Pronto
+              Não configurada
             </div>
             <span className="text-[11px] text-slate-400 mt-1">
-              Conexão com API Neon disponível
+              Integração remota pendente; dados locais preservados
             </span>
           </div>
 
@@ -164,7 +165,7 @@ export const SyncModule: React.FC = () => {
               {syncStatus.completed_count} registros
             </div>
             <span className="text-[11px] text-slate-400 mt-1">
-              Gravados na nuvem com idempotência
+              Registros marcados como concluídos localmente; envio não comprovado
             </span>
           </div>
 
@@ -212,7 +213,7 @@ export const SyncModule: React.FC = () => {
             {!syncStatus || syncStatus.recent_items.length === 0 ? (
               <tr>
                 <td colSpan={6} className="py-12 text-center text-slate-400 text-xs">
-                  A fila de sincronização está vazia. Todas as operações locais estão sincronizadas!
+                  A fila de sincronização está vazia. Não há registros recentes na fila.
                 </td>
               </tr>
             ) : (
