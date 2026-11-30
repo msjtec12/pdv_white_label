@@ -1,0 +1,8 @@
+{
+  "name": "konnexy-pdv-cloud-core",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@neondatabase/serverless": "^1.0.2"
+  }
+}
