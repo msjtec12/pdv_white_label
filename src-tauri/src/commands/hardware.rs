@@ -85,11 +85,11 @@ pub fn test_printer(_printer_name: String, width_mm: u32) -> Result<bool, String
 
     // Gravar em spool local temporário para auditoria de saída física
     let spool_dir = PathBuf::from("./data/spool");
-    let _ = fs::create_dir_all(&spool_dir);
+    fs::create_dir_all(&spool_dir).map_err(|e| e.to_string())?;
     let spool_file = spool_dir.join(format!("test_print_{}.bin", chrono::Utc::now().timestamp()));
-    let _ = fs::write(spool_file, bytes);
+    fs::write(spool_file, bytes).map_err(|e| e.to_string())?;
 
-    Ok(true)
+    Err("Saída gerada apenas para diagnóstico. Impressão física ainda não implementada.".to_string())
 }
 
 #[tauri::command]
@@ -228,11 +228,11 @@ pub fn print_sale_receipt(
 
     // Gravar em spool local
     let spool_dir = PathBuf::from("./data/spool");
-    let _ = fs::create_dir_all(&spool_dir);
+    fs::create_dir_all(&spool_dir).map_err(|e| e.to_string())?;
     let spool_file = spool_dir.join(format!("receipt_sale_{}.bin", sale_number));
-    let _ = fs::write(spool_file, bytes);
+    fs::write(spool_file, bytes).map_err(|e| e.to_string())?;
 
-    Ok(true)
+    Err("Saída gerada apenas para diagnóstico. Impressão física ainda não implementada.".to_string())
 }
 
 #[tauri::command]
@@ -242,9 +242,9 @@ pub fn trigger_cash_drawer(_printer_name: String) -> Result<bool, String> {
     let bytes = builder.build();
 
     let spool_dir = PathBuf::from("./data/spool");
-    let _ = fs::create_dir_all(&spool_dir);
+    fs::create_dir_all(&spool_dir).map_err(|e| e.to_string())?;
     let spool_file = spool_dir.join(format!("drawer_pulse_{}.bin", chrono::Utc::now().timestamp()));
-    let _ = fs::write(spool_file, bytes);
+    fs::write(spool_file, bytes).map_err(|e| e.to_string())?;
 
-    Ok(true)
+    Err("Saída gerada apenas para diagnóstico. Impressão física ainda não implementada.".to_string())
 }
