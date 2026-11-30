@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Permissões padrão para a janela principal do Konnexy PDV Core",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

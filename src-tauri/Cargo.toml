@@ -1,0 +1,24 @@
+[package]
+name = "konnexy-pdv-core"
+version = "0.1.0"
+description = "Konnexy PDV Core - Sistema de Ponto de Venda e Gestão Comercial White Label"
+authors = ["Konnexy Engineering Team"]
+edition = "2021"
+
+[lib]
+name = "konnexy_pdv_core_lib"
+crate-type = ["staticlib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.33", features = ["bundled"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+sha2 = "0.10"
+hex = "0.4"

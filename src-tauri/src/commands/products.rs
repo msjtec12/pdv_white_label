@@ -1,0 +1,519 @@
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use tauri::State;
+use uuid::Uuid;
+use crate::db::DatabaseManager;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CategoryItem {
+    pub id: String,
+    pub name: String,
+    pub color_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VariantDetail {
+    pub id: String,
+    pub product_id: String,
+    pub name: String,
+    pub sku: Option<String>,
+    pub barcode: Option<String>,
+    pub cost_price_cents: Option<i64>,
+    pub sale_price_cents: Option<i64>,
+    pub current_stock: f64,
+    pub min_stock: f64,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProductDetail {
+    pub id: String,
+    pub category_id: Option<String>,
+    pub category_name: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+    pub sku: Option<String>,
+    pub barcode: Option<String>,
+    pub unit_type: String,
+    pub cost_price_cents: i64,
+    pub sale_price_cents: i64,
+    pub min_stock: f64,
+    pub current_stock: f64,
+    pub allow_fractional: bool,
+    pub active: bool,
+    pub variants: Vec<VariantDetail>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateProductPayload {
+    pub category_id: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+    pub sku: Option<String>,
+    pub barcode: Option<String>,
+    pub unit_type: String,
+    pub cost_price_cents: i64,
+    pub sale_price_cents: i64,
+    pub min_stock: f64,
+    pub initial_stock: f64,
+    pub allow_fractional: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateVariantPayload {
+    pub product_id: String,
+    pub name: String,
+    pub sku: Option<String>,
+    pub barcode: Option<String>,
+    pub cost_price_cents: Option<i64>,
+    pub sale_price_cents: Option<i64>,
+    pub initial_stock: f64,
+    pub min_stock: f64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StockMovementPayload {
+    pub product_id: String,
+    pub variant_id: Option<String>,
+    pub movement_type: String, // purchase, adjustment_positive, adjustment_negative, return
+    pub quantity: f64,
+    pub reason: String,
+    pub user_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StockMovementRecord {
+    pub id: String,
+    pub product_id: String,
+    pub product_name: String,
+    pub movement_type: String,
+    pub quantity: f64,
+    pub previous_stock: f64,
+    pub new_stock: f64,
+    pub reason: Option<String>,
+    pub user_name: String,
+    pub created_at: String,
+}
+
+#[tauri::command]
+pub fn list_categories(db: State<'_, DatabaseManager>) -> Result<Vec<CategoryItem>, String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+
+    let mut stmt = conn
+        .prepare("SELECT id, name, color_hex FROM categories WHERE deleted_at IS NULL ORDER BY name ASC")
+        .map_err(|e| e.to_string())?;
+
+    let iter = stmt
+        .query_map([], |row| {
+            Ok(CategoryItem {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                color_hex: row.get(2)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    Ok(iter.filter_map(Result::ok).collect())
+}
+
+#[tauri::command]
+pub fn create_category(
+    db: State<'_, DatabaseManager>,
+    name: String,
+    color_hex: Option<String>,
+) -> Result<CategoryItem, String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let id = Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+
+    conn.execute(
+        "INSERT INTO categories (id, name, color_hex, active, created_at, updated_at) VALUES (?1, ?2, ?3, 1, ?4, ?5)",
+        params![id, name, color_hex, now, now],
+    ).map_err(|e| e.to_string())?;
+
+    Ok(CategoryItem { id, name, color_hex })
+}
+
+#[tauri::command]
+pub fn list_products(db: State<'_, DatabaseManager>) -> Result<Vec<ProductDetail>, String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.id, p.category_id, c.name as category_name, p.name, p.description, 
+                    p.sku, p.barcode, p.unit_type, p.cost_price_cents, p.sale_price_cents, 
+                    p.min_stock, p.current_stock, p.allow_fractional, p.active
+             FROM products p
+             LEFT JOIN categories c ON p.category_id = c.id
+             WHERE p.deleted_at IS NULL
+             ORDER BY p.name ASC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let prod_iter = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, f64>(10)?,
+                row.get::<_, f64>(11)?,
+                row.get::<_, i64>(12)? == 1,
+                row.get::<_, i64>(13)? == 1,
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut products = Vec::new();
+
+    for p in prod_iter.filter_map(Result::ok) {
+        let (id, category_id, category_name, name, description, sku, barcode, unit_type,
+             cost_price_cents, sale_price_cents, min_stock, current_stock, allow_fractional, active) = p;
+
+        // Buscar variantes do produto
+        let mut var_stmt = conn
+            .prepare(
+                "SELECT id, product_id, name, sku, barcode, cost_price_cents, sale_price_cents, current_stock, min_stock, active
+                 FROM product_variants
+                 WHERE product_id = ?1 AND deleted_at IS NULL
+                 ORDER BY name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let variants: Vec<VariantDetail> = var_stmt
+            .query_map(params![id], |r| {
+                Ok(VariantDetail {
+                    id: r.get(0)?,
+                    product_id: r.get(1)?,
+                    name: r.get(2)?,
+                    sku: r.get(3)?,
+                    barcode: r.get(4)?,
+                    cost_price_cents: r.get(5)?,
+                    sale_price_cents: r.get(6)?,
+                    current_stock: r.get(7)?,
+                    min_stock: r.get(8)?,
+                    active: r.get::<_, i64>(9)? == 1,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+
+        products.push(ProductDetail {
+            id,
+            category_id,
+            category_name,
+            name,
+            description,
+            sku,
+            barcode,
+            unit_type,
+            cost_price_cents,
+            sale_price_cents,
+            min_stock,
+            current_stock,
+            allow_fractional,
+            active,
+            variants,
+        });
+    }
+
+    Ok(products)
+}
+
+#[tauri::command]
+pub fn create_product(
+    db: State<'_, DatabaseManager>,
+    payload: CreateProductPayload,
+) -> Result<ProductDetail, String> {
+    let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let product_id = Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    tx.execute(
+        "INSERT INTO products (
+            id, category_id, name, description, sku, barcode, unit_type,
+            cost_price_cents, sale_price_cents, min_stock, current_stock,
+            allow_fractional, active, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14)",
+        params![
+            product_id,
+            payload.category_id,
+            payload.name,
+            payload.description,
+            payload.sku,
+            payload.barcode,
+            payload.unit_type,
+            payload.cost_price_cents,
+            payload.sale_price_cents,
+            payload.min_stock,
+            payload.initial_stock,
+            payload.allow_fractional as i64,
+            now,
+            now
+        ],
+    ).map_err(|e| format!("Erro ao criar produto: {}", e))?;
+
+    // Se houver estoque inicial > 0, registrar movimentação auditável de entrada
+    if payload.initial_stock > 0.0 {
+        let mov_id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO stock_movements (id, product_id, type, quantity, previous_stock, new_stock, reason, user_id, created_at)
+             VALUES (?1, ?2, 'adjustment_positive', ?3, 0.0, ?4, 'Estoque inicial no cadastro', 'admin', ?5)",
+            params![mov_id, product_id, payload.initial_stock, payload.initial_stock, now],
+        ).map_err(|e| e.to_string())?;
+    }
+
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(ProductDetail {
+        id: product_id,
+        category_id: payload.category_id,
+        category_name: None,
+        name: payload.name,
+        description: payload.description,
+        sku: payload.sku,
+        barcode: payload.barcode,
+        unit_type: payload.unit_type,
+        cost_price_cents: payload.cost_price_cents,
+        sale_price_cents: payload.sale_price_cents,
+        min_stock: payload.min_stock,
+        current_stock: payload.initial_stock,
+        allow_fractional: payload.allow_fractional,
+        active: true,
+        variants: Vec::new(),
+    })
+}
+
+#[tauri::command]
+pub fn create_variant(
+    db: State<'_, DatabaseManager>,
+    payload: CreateVariantPayload,
+) -> Result<VariantDetail, String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let variant_id = Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+
+    conn.execute(
+        "INSERT INTO product_variants (
+            id, product_id, name, sku, barcode, cost_price_cents, sale_price_cents,
+            current_stock, min_stock, active, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11)",
+        params![
+            variant_id,
+            payload.product_id,
+            payload.name,
+            payload.sku,
+            payload.barcode,
+            payload.cost_price_cents,
+            payload.sale_price_cents,
+            payload.initial_stock,
+            payload.min_stock,
+            now,
+            now
+        ],
+    ).map_err(|e| format!("Erro ao criar variante: {}", e))?;
+
+    Ok(VariantDetail {
+        id: variant_id,
+        product_id: payload.product_id,
+        name: payload.name,
+        sku: payload.sku,
+        barcode: payload.barcode,
+        cost_price_cents: payload.cost_price_cents,
+        sale_price_cents: payload.sale_price_cents,
+        current_stock: payload.initial_stock,
+        min_stock: payload.min_stock,
+        active: true,
+    })
+}
+
+#[tauri::command]
+pub fn record_stock_movement(
+    db: State<'_, DatabaseManager>,
+    payload: StockMovementPayload,
+) -> Result<bool, String> {
+    let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let now = chrono::Utc::now().to_rfc3339();
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    // 1. Obter estoque atual do produto
+    let current_stock: f64 = tx
+        .query_row(
+            "SELECT current_stock FROM products WHERE id = ?1",
+            params![payload.product_id],
+            |r| r.get(0),
+        )
+        .map_err(|_| "Produto não encontrado".to_string())?;
+
+    // 2. Calcular novo estoque
+    let delta = match payload.movement_type.as_str() {
+        "purchase" | "adjustment_positive" | "return" => payload.quantity.abs(),
+        "adjustment_negative" | "sale" | "loss" => -payload.quantity.abs(),
+        _ => return Err(format!("Tipo de movimentação inválido: {}", payload.movement_type)),
+    };
+
+    let new_stock = current_stock + delta;
+
+    // Regra de integridade: prevenção de inconsistências
+    if new_stock < 0.0 && (payload.movement_type == "loss" || payload.movement_type == "adjustment_negative") {
+        return Err(format!(
+            "Operação rejeitada: Estoque insuficiente (Atual: {}, Solicitado: -{})",
+            current_stock, payload.quantity.abs()
+        ));
+    }
+
+    // 3. Atualizar produto
+    tx.execute(
+        "UPDATE products SET current_stock = ?1, updated_at = ?2 WHERE id = ?3",
+        params![new_stock, now, payload.product_id],
+    ).map_err(|e| e.to_string())?;
+
+    // 4. Se houver variante, atualizar a variante também
+    if let Some(var_id) = &payload.variant_id {
+        let var_stock: f64 = tx
+            .query_row(
+                "SELECT current_stock FROM product_variants WHERE id = ?1",
+                params![var_id],
+                |r| r.get(0),
+            )
+            .map_err(|_| "Variante não encontrada".to_string())?;
+
+        let new_var_stock = var_stock + delta;
+        tx.execute(
+            "UPDATE product_variants SET current_stock = ?1, updated_at = ?2 WHERE id = ?3",
+            params![new_var_stock, now, var_id],
+        ).map_err(|e| e.to_string())?;
+    }
+
+    // 5. Registrar movimentação auditável
+    let mov_id = Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO stock_movements (id, product_id, type, quantity, previous_stock, new_stock, reason, user_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            mov_id,
+            payload.product_id,
+            payload.movement_type,
+            payload.quantity.abs(),
+            current_stock,
+            new_stock,
+            payload.reason,
+            payload.user_id,
+            now
+        ],
+    ).map_err(|e| e.to_string())?;
+
+    // 6. Registrar em audit_logs
+    let audit_id = Uuid::new_v4().to_string();
+    let _ = tx.execute(
+        "INSERT INTO audit_logs (id, user_id, action, entity_name, entity_id, details_json, ip_or_terminal, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            audit_id,
+            payload.user_id,
+            "STOCK_MOVEMENT",
+            "stock_movements",
+            mov_id,
+            format!(
+                "{{\"type\":\"{}\",\"qty\":{},\"prev\":{},\"new\":{},\"reason\":\"{}\"}}",
+                payload.movement_type, payload.quantity.abs(), current_stock, new_stock, payload.reason
+            ),
+            "local",
+            now
+        ],
+    );
+
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn list_stock_movements(
+    db: State<'_, DatabaseManager>,
+    product_id: Option<String>,
+) -> Result<Vec<StockMovementRecord>, String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+
+    let sql = match product_id {
+        Some(_) => {
+            "SELECT sm.id, sm.product_id, p.name as product_name, sm.type, sm.quantity,
+                    sm.previous_stock, sm.new_stock, sm.reason, u.name as user_name, sm.created_at
+             FROM stock_movements sm
+             JOIN products p ON sm.product_id = p.id
+             LEFT JOIN users u ON sm.user_id = u.id
+             WHERE sm.product_id = ?1
+             ORDER BY sm.created_at DESC
+             LIMIT 100"
+        }
+        None => {
+            "SELECT sm.id, sm.product_id, p.name as product_name, sm.type, sm.quantity,
+                    sm.previous_stock, sm.new_stock, sm.reason, u.name as user_name, sm.created_at
+             FROM stock_movements sm
+             JOIN products p ON sm.product_id = p.id
+             LEFT JOIN users u ON sm.user_id = u.id
+             ORDER BY sm.created_at DESC
+             LIMIT 100"
+        }
+    };
+
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+
+    let mut results = Vec::new();
+
+    if let Some(pid) = product_id {
+        let iter = stmt.query_map(params![pid], |row| {
+            Ok(StockMovementRecord {
+                id: row.get(0)?,
+                product_id: row.get(1)?,
+                product_name: row.get(2)?,
+                movement_type: row.get(3)?,
+                quantity: row.get(4)?,
+                previous_stock: row.get(5)?,
+                new_stock: row.get(6)?,
+                reason: row.get(7)?,
+                user_name: row.get::<_, Option<String>>(8)?.unwrap_or_else(|| "Sistema".to_string()),
+                created_at: row.get(9)?,
+            })
+        }).map_err(|e| e.to_string())?;
+
+        for item in iter {
+            if let Ok(rec) = item {
+                results.push(rec);
+            }
+        }
+    } else {
+        let iter = stmt.query_map([], |row| {
+            Ok(StockMovementRecord {
+                id: row.get(0)?,
+                product_id: row.get(1)?,
+                product_name: row.get(2)?,
+                movement_type: row.get(3)?,
+                quantity: row.get(4)?,
+                previous_stock: row.get(5)?,
+                new_stock: row.get(6)?,
+                reason: row.get(7)?,
+                user_name: row.get::<_, Option<String>>(8)?.unwrap_or_else(|| "Sistema".to_string()),
+                created_at: row.get(9)?,
+            })
+        }).map_err(|e| e.to_string())?;
+
+        for item in iter {
+            if let Ok(rec) = item {
+                results.push(rec);
+            }
+        }
+    }
+
+    Ok(results)
+}

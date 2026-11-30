@@ -1,0 +1,46 @@
+{
+  "brandId": "konnexy-default",
+  "appName": "Konnexy PDV Core",
+  "companyName": "Konnexy Tecnologia Comercial Ltda",
+  "tradeName": "Konnexy Automação",
+  "cnpj": "12.345.678/0001-90",
+  "ie": "123.456.789.000",
+  "phone": "(11) 4002-8922",
+  "email": "contato@konnexy.com.br",
+  "address": {
+    "street": "Avenida Paulista",
+    "number": "1000",
+    "neighborhood": "Bela Vista",
+    "city": "São Paulo",
+    "state": "SP",
+    "zip": "01310-100"
+  },
+  "theme": {
+    "mode": "light",
+    "primaryColor": "#0284c7",
+    "primaryHover": "#0369a1",
+    "accentColor": "#0ea5e9",
+    "borderRadius": "0.5rem"
+  },
+  "modules": {
+    "dashboard": true,
+    "pos": true,
+    "products": true,
+    "inventory": true,
+    "customers": true,
+    "suppliers": true,
+    "financial": true,
+    "reports": true,
+    "audit": true,
+    "settings": true,
+    "cloudSync": false
+  },
+  "receipt": {
+    "showLogo": true,
+    "headerLines": [
+      "Konnexy PDV - Automação Comercial",
+      "CNPJ: 12.345.678/0001-90"
+    ],
+    "footer": "Obrigado pela preferência! Volte sempre."
+  }
+}

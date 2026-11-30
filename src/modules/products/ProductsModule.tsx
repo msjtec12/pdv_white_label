@@ -1,0 +1,498 @@
+import React, { useState, useEffect } from "react";
+import { 
+  Plus, 
+  Search, 
+  Barcode, 
+  Layers, 
+  ChevronDown, 
+  ChevronRight,
+  Scale,
+  Package,
+  Check
+} from "lucide-react";
+import { Card } from "../../design-system/components/Card";
+import { Button } from "../../design-system/components/Button";
+import { Input } from "../../design-system/components/Input";
+import { Badge } from "../../design-system/components/Badge";
+import { formatCurrency, parseCurrencyToCents } from "../../core/money";
+import { 
+  ProductDetail, 
+  CategoryItem, 
+  listProductsIpc, 
+  createProductIpc, 
+  createVariantIpc, 
+  listCategoriesIpc 
+} from "../../services/products";
+
+export const ProductsModule: React.FC = () => {
+  const [products, setProducts] = useState<ProductDetail[]>([]);
+  const [categories, setCategories] = useState<CategoryItem[]>([]);
+  const [search, setSearch] = useState("");
+  const [expandedProducts, setExpandedProducts] = useState<Record<string, boolean>>({});
+
+  // Modal Novo Produto
+  const [showAddModal, setShowAddModal] = useState(false);
+  const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
+  const [categoryId, setCategoryId] = useState("");
+  const [sku, setSku] = useState("");
+  const [barcode, setBarcode] = useState("");
+  const [unitType, setUnitType] = useState("UN");
+  const [costInput, setCostInput] = useState("");
+  const [saleInput, setSaleInput] = useState("");
+  const [minStock, setMinStock] = useState("5");
+  const [initialStock, setInitialStock] = useState("10");
+  const [allowFractional, setAllowFractional] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  // Modal Nova Variante
+  const [variantModalProduct, setVariantModalProduct] = useState<ProductDetail | null>(null);
+  const [variantName, setVariantName] = useState("");
+  const [variantSku, setVariantSku] = useState("");
+  const [variantBarcode, setVariantBarcode] = useState("");
+  const [variantSaleInput, setVariantSaleInput] = useState("");
+  const [variantStock, setVariantStock] = useState("5");
+
+  const loadAll = async () => {
+    try {
+      const [prods, cats] = await Promise.all([
+        listProductsIpc(),
+        listCategoriesIpc(),
+      ]);
+      setProducts(prods);
+      setCategories(cats);
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  useEffect(() => {
+    loadAll();
+  }, []);
+
+  const toggleExpand = (id: string) => {
+    setExpandedProducts((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const handleCreateProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name || !saleInput) return;
+
+    setIsSaving(true);
+    setFeedback(null);
+
+    try {
+      await createProductIpc({
+        name,
+        description: description || undefined,
+        category_id: categoryId || undefined,
+        sku: sku || undefined,
+        barcode: barcode || undefined,
+        unit_type: unitType,
+        cost_price_cents: parseCurrencyToCents(costInput),
+        sale_price_cents: parseCurrencyToCents(saleInput),
+        min_stock: parseFloat(minStock) || 0,
+        initial_stock: parseFloat(initialStock) || 0,
+        allow_fractional: allowFractional,
+      });
+
+      setFeedback(`Produto '${name}' cadastrado com sucesso!`);
+      setShowAddModal(false);
+      setName("");
+      setDescription("");
+      setSku("");
+      setBarcode("");
+      setCostInput("");
+      setSaleInput("");
+      await loadAll();
+      setTimeout(() => setFeedback(null), 3500);
+    } catch (err: unknown) {
+      setFeedback(err instanceof Error ? err.message : "Erro ao cadastrar produto");
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleCreateVariant = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!variantModalProduct || !variantName) return;
+
+    setIsSaving(true);
+    try {
+      await createVariantIpc({
+        product_id: variantModalProduct.id,
+        name: variantName,
+        sku: variantSku || undefined,
+        barcode: variantBarcode || undefined,
+        sale_price_cents: variantSaleInput ? parseCurrencyToCents(variantSaleInput) : undefined,
+        initial_stock: parseFloat(variantStock) || 0,
+        min_stock: 2,
+      });
+
+      setFeedback(`Variante '${variantName}' adicionada a '${variantModalProduct.name}'!`);
+      setVariantModalProduct(null);
+      setVariantName("");
+      setVariantSku("");
+      setVariantBarcode("");
+      setVariantSaleInput("");
+      setVariantStock("5");
+      await loadAll();
+      setTimeout(() => setFeedback(null), 3500);
+    } catch (err: unknown) {
+      setFeedback(err instanceof Error ? err.message : "Erro ao cadastrar variante");
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const filteredProducts = products.filter(
+    (p) =>
+      p.name.toLowerCase().includes(search.toLowerCase()) ||
+      (p.sku && p.sku.toLowerCase().includes(search.toLowerCase())) ||
+      (p.barcode && p.barcode.includes(search))
+  );
+
+  return (
+    <div className="p-8 max-w-7xl mx-auto flex flex-col gap-6">
+      <div className="flex items-center justify-between">
+        <div>
+          <h2 className="text-2xl font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2.5">
+            <Package className="w-6 h-6 text-[var(--primary)]" />
+            Catálogo de Produtos, Variantes & Preços
+          </h2>
+          <p className="text-sm text-slate-500 mt-1">
+            Cadastro de itens simples, variantes de atributos, códigos EAN/SKU e produtos por peso para balança.
+          </p>
+        </div>
+        <Button onClick={() => setShowAddModal(true)} className="gap-2">
+          <Plus className="w-4 h-4" /> Novo Produto
+        </Button>
+      </div>
+
+      {feedback && (
+        <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs rounded-lg flex items-center gap-2">
+          <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+          <span>{feedback}</span>
+        </div>
+      )}
+
+      {/* Tabela de Produtos com Variantes Expansíveis */}
+      <Card>
+        <div className="mb-4 flex items-center justify-between">
+          <div className="relative w-80">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Buscar por nome, SKU ou código..."
+              className="pl-9 h-10"
+            />
+          </div>
+          <span className="text-xs text-slate-400">
+            Total: <strong>{filteredProducts.length}</strong> produtos cadastrados
+          </span>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead className="bg-slate-50 dark:bg-slate-800/60 text-xs font-semibold text-slate-400 uppercase border-b border-slate-200 dark:border-slate-800">
+              <tr>
+                <th className="py-3 px-3 w-8"></th>
+                <th className="py-3 px-4">Produto & Detalhes</th>
+                <th className="py-3 px-4">Categoria</th>
+                <th className="py-3 px-4">Unidade</th>
+                <th className="py-3 px-4">Preço Custo</th>
+                <th className="py-3 px-4">Preço Venda</th>
+                <th className="py-3 px-4">Estoque</th>
+                <th className="py-3 px-4 text-right">Ações</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {filteredProducts.map((p) => {
+                const isExpanded = !!expandedProducts[p.id];
+                const hasVariants = p.variants.length > 0;
+
+                return (
+                  <React.Fragment key={p.id}>
+                    <tr className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30">
+                      <td className="py-3 px-3">
+                        {hasVariants ? (
+                          <button
+                            onClick={() => toggleExpand(p.id)}
+                            className="p-1 rounded text-slate-400 hover:text-slate-600 cursor-pointer"
+                          >
+                            {isExpanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                          </button>
+                        ) : null}
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                          {p.name}
+                          {p.allow_fractional && (
+                            <span title="Produto fracionado por balança (KG)">
+                              <Scale className="w-3.5 h-3.5 text-amber-500" />
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-xs text-slate-400 flex items-center gap-2 mt-0.5">
+                          {p.barcode && (
+                            <span className="flex items-center gap-1">
+                              <Barcode className="w-3 h-3" /> {p.barcode}
+                            </span>
+                          )}
+                          {p.sku && <span>SKU: {p.sku}</span>}
+                          {hasVariants && (
+                            <span className="text-[var(--primary)] font-medium">
+                              ({p.variants.length} variantes)
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <Badge variant="neutral">{p.category_name || "Geral"}</Badge>
+                      </td>
+                      <td className="py-3 px-4 font-mono text-xs">{p.unit_type}</td>
+                      <td className="py-3 px-4 text-slate-500">{formatCurrency(p.cost_price_cents)}</td>
+                      <td className="py-3 px-4 font-bold text-slate-800 dark:text-slate-100">
+                        {formatCurrency(p.sale_price_cents)}
+                      </td>
+                      <td className="py-3 px-4 font-medium">
+                        {p.current_stock} {p.unit_type.toLowerCase()}
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => setVariantModalProduct(p)}
+                          className="text-xs gap-1"
+                        >
+                          <Plus className="w-3 h-3" /> Variante
+                        </Button>
+                      </td>
+                    </tr>
+
+                    {/* Linhas de Variantes quando Expandido */}
+                    {isExpanded &&
+                      p.variants.map((v) => (
+                        <tr key={v.id} className="bg-slate-50/80 dark:bg-slate-900/40 text-xs">
+                          <td></td>
+                          <td className="py-2.5 px-4 pl-8" colSpan={2}>
+                            <div className="font-medium text-slate-700 dark:text-slate-300 flex items-center gap-2">
+                              <Layers className="w-3 h-3 text-[var(--primary)]" />
+                              Variante: <strong>{v.name}</strong>
+                            </div>
+                            <div className="text-[11px] text-slate-400 mt-0.5">
+                              {v.barcode ? `EAN: ${v.barcode}` : ""} {v.sku ? `• SKU: ${v.sku}` : ""}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-4 font-mono">{p.unit_type}</td>
+                          <td className="py-2.5 px-4 text-slate-400">
+                            {v.cost_price_cents ? formatCurrency(v.cost_price_cents) : "Padrão"}
+                          </td>
+                          <td className="py-2.5 px-4 font-bold text-slate-700 dark:text-slate-200">
+                            {v.sale_price_cents ? formatCurrency(v.sale_price_cents) : formatCurrency(p.sale_price_cents)}
+                          </td>
+                          <td className="py-2.5 px-4 font-semibold text-slate-600 dark:text-slate-300">
+                            {v.current_stock} un
+                          </td>
+                          <td></td>
+                        </tr>
+                      ))}
+                  </React.Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+
+      {/* Modal Novo Produto */}
+      {showAddModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl max-w-2xl w-full p-6 max-h-[90vh] overflow-y-auto">
+            <h3 className="font-bold text-lg text-slate-800 dark:text-slate-100 mb-4 pb-2 border-b border-slate-100 dark:border-slate-800">
+              Cadastrar Novo Produto
+            </h3>
+
+            <form onSubmit={handleCreateProduct} className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="md:col-span-2">
+                <Input
+                  label="Nome do Produto *"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Ex: Queijo Minas Artesanal"
+                  required
+                />
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Categoria
+                </label>
+                <select
+                  value={categoryId}
+                  onChange={(e) => setCategoryId(e.target.value)}
+                  className="h-10 px-3 rounded-[var(--radius)] border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                >
+                  <option value="">Sem categoria (Geral)</option>
+                  {categories.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Unidade de Medida
+                </label>
+                <select
+                  value={unitType}
+                  onChange={(e) => setUnitType(e.target.value)}
+                  className="h-10 px-3 rounded-[var(--radius)] border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
+                >
+                  <option value="UN">UN (Unidade)</option>
+                  <option value="KG">KG (Quilo - Balança)</option>
+                  <option value="LT">LT (Litro)</option>
+                  <option value="MT">MT (Metro)</option>
+                  <option value="CX">CX (Caixa)</option>
+                </select>
+              </div>
+
+              <Input
+                label="Código de Barras / EAN-13"
+                value={barcode}
+                onChange={(e) => setBarcode(e.target.value)}
+                placeholder="Ex: 7891234567890"
+              />
+
+              <Input
+                label="SKU / Código Interno"
+                value={sku}
+                onChange={(e) => setSku(e.target.value)}
+                placeholder="Ex: PROD-001"
+              />
+
+              <Input
+                label="Preço de Custo (R$)"
+                value={costInput}
+                onChange={(e) => setCostInput(e.target.value)}
+                placeholder="0,00"
+              />
+
+              <Input
+                label="Preço de Venda (R$) *"
+                value={saleInput}
+                onChange={(e) => setSaleInput(e.target.value)}
+                placeholder="0,00"
+                required
+              />
+
+              <Input
+                label="Estoque Inicial"
+                type="number"
+                step="any"
+                value={initialStock}
+                onChange={(e) => setInitialStock(e.target.value)}
+              />
+
+              <Input
+                label="Estoque Mínimo para Alerta"
+                type="number"
+                step="any"
+                value={minStock}
+                onChange={(e) => setMinStock(e.target.value)}
+              />
+
+              <div className="md:col-span-2">
+                <label className="flex items-center gap-2 cursor-pointer text-sm font-medium text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={allowFractional}
+                    onChange={(e) => setAllowFractional(e.target.checked)}
+                    className="w-4 h-4 rounded text-[var(--primary)]"
+                  />
+                  <span>Permitir venda fracionada (Check-out com pesagem na balança comercial)</span>
+                </label>
+              </div>
+
+              <div className="md:col-span-2 flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <Button type="button" variant="outline" onClick={() => setShowAddModal(false)}>
+                  Cancelar
+                </Button>
+                <Button type="submit" isLoading={isSaving}>
+                  Cadastrar Produto
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Nova Variante */}
+      {variantModalProduct && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl max-w-md w-full p-6">
+            <h3 className="font-bold text-lg text-slate-800 dark:text-slate-100 mb-1">
+              Nova Variante
+            </h3>
+            <p className="text-xs text-slate-400 mb-4 pb-2 border-b border-slate-100 dark:border-slate-800">
+              Produto pai: <strong>{variantModalProduct.name}</strong>
+            </p>
+
+            <form onSubmit={handleCreateVariant} className="flex flex-col gap-4">
+              <Input
+                label="Nome da Variante *"
+                value={variantName}
+                onChange={(e) => setVariantName(e.target.value)}
+                placeholder="Ex: Tamanho G / Cor Azul / 220V"
+                required
+                autoFocus
+              />
+
+              <Input
+                label="SKU da Variante"
+                value={variantSku}
+                onChange={(e) => setVariantSku(e.target.value)}
+                placeholder="Ex: PROD-AZUL-G"
+              />
+
+              <Input
+                label="Código de Barras Específico"
+                value={variantBarcode}
+                onChange={(e) => setVariantBarcode(e.target.value)}
+                placeholder="Ex: 7891234567891"
+              />
+
+              <Input
+                label="Preço de Venda Próprio (R$ - opcional)"
+                value={variantSaleInput}
+                onChange={(e) => setVariantSaleInput(e.target.value)}
+                placeholder={`Se vazio, usa ${formatCurrency(variantModalProduct.sale_price_cents)}`}
+              />
+
+              <Input
+                label="Estoque Inicial da Variante"
+                type="number"
+                step="any"
+                value={variantStock}
+                onChange={(e) => setVariantStock(e.target.value)}
+              />
+
+              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <Button type="button" variant="outline" onClick={() => setVariantModalProduct(null)}>
+                  Cancelar
+                </Button>
+                <Button type="submit" isLoading={isSaving}>
+                  Adicionar Variante
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
