@@ -1,0 +1,39 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "services": {
+    "admin": {
+      "root": "apps/admin",
+      "framework": "vite"
+    },
+    "gateway": {
+      "root": "apps/gateway",
+      "runtime": "nodejs",
+      "bindings": [
+        {
+          "type": "service",
+          "service": "core",
+          "format": "url",
+          "env": "PDV_CORE_URL"
+        }
+      ]
+    },
+    "core": {
+      "root": "apps/core",
+      "runtime": "nodejs"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": {
+        "service": "gateway"
+      }
+    },
+    {
+      "source": "/(.*)",
+      "destination": {
+        "service": "admin"
+      }
+    }
+  ]
+}

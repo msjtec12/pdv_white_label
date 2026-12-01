@@ -1,0 +1,10 @@
+BEGIN;
+CREATE TABLE IF NOT EXISTS companies (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name text NOT NULL CHECK(length(trim(name))>0), tax_id text UNIQUE, created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS installations (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL REFERENCES companies(id), machine_id text NOT NULL, active boolean NOT NULL DEFAULT true, created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(company_id,machine_id), UNIQUE(company_id,id));
+CREATE TABLE IF NOT EXISTS licenses (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL REFERENCES companies(id), plan text NOT NULL, expires_at timestamptz NOT NULL, active boolean NOT NULL DEFAULT true, created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS license_events (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), license_id uuid NOT NULL REFERENCES licenses(id), event_type text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS sync_events (company_id uuid NOT NULL, installation_id uuid NOT NULL, event_id uuid NOT NULL, payload jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(installation_id,event_id), FOREIGN KEY(company_id,installation_id) REFERENCES installations(company_id,id));
+CREATE TABLE IF NOT EXISTS backup_records (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), company_id uuid NOT NULL, installation_id uuid NOT NULL, object_key text NOT NULL, sha256 text NOT NULL CHECK(sha256 ~ '^[0-9a-f]{64}$'), created_at timestamptz NOT NULL DEFAULT now(), FOREIGN KEY(company_id,installation_id) REFERENCES installations(company_id,id));
+CREATE TABLE IF NOT EXISTS app_releases (version text PRIMARY KEY, download_url text NOT NULL, sha256 text NOT NULL CHECK(sha256 ~ '^[0-9a-f]{64}$'), created_at timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS brand_configs (company_id uuid PRIMARY KEY REFERENCES companies(id), config jsonb NOT NULL DEFAULT '{}'::jsonb, updated_at timestamptz NOT NULL DEFAULT now());
+COMMIT;
