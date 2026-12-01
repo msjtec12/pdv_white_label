@@ -7,6 +7,7 @@ use std::sync::Mutex;
 
 pub struct DatabaseManager {
     pub conn: Mutex<Connection>,
+    pub db_path: PathBuf,
 }
 
 impl DatabaseManager {
@@ -16,12 +17,13 @@ impl DatabaseManager {
         }
 
         let mut conn = Connection::open(&db_path)?;
-        
+
         // Executar migrations versionadas
         migrations::run_migrations(&mut conn)?;
 
         Ok(Self {
             conn: Mutex::new(conn),
+            db_path,
         })
     }
 }

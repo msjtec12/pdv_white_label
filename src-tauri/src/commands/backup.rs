@@ -1,14 +1,24 @@
 use hex;
-use rusqlite::Connection;
+use rusqlite::{backup::Backup, params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tauri::State;
+use uuid::Uuid;
 
-use crate::db::DatabaseManager;
+use crate::db::{migrations, DatabaseManager};
 
-#[derive(Debug, Serialize, Deserialize)]
+const REQUIRED_TABLES: &[&str] = &[
+    "schema_migrations",
+    "users",
+    "products",
+    "sales",
+    "pos_sessions",
+];
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct BackupMetadata {
     pub filename: String,
     pub filepath: String,
@@ -19,11 +29,227 @@ pub struct BackupMetadata {
     pub total_sales: i64,
 }
 
-fn compute_file_sha256(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BackupVerificationReport {
+    pub is_valid: bool,
+    pub integrity_status: String,
+    pub sha256_hash: String,
+    pub manifest_matched: Option<bool>,
+    pub schema_version: i64,
+    pub total_products: i64,
+    pub total_sales: i64,
+}
+
+pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|e| format!("Erro ao ler arquivo de backup: {}", e))?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Valida integridade física (PRAGMA integrity_check), checksum SHA-256 do manifesto e estrutura de tabelas.
+pub fn verify_backup_file(path: &Path) -> Result<BackupVerificationReport, String> {
+    if !path.exists() {
+        return Err("O arquivo de backup especificado não existe.".to_string());
+    }
+    let meta_fs = fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta_fs.len() == 0 {
+        return Err("O arquivo de backup está vazio ou corrompido.".to_string());
+    }
+
+    let actual_sha256 = compute_file_sha256(path)?;
+
+    // Verificar manifesto .kdb.json se existir ao lado do arquivo
+    let manifest_path = path.with_extension("kdb.json");
+    let manifest_matched = if manifest_path.exists() {
+        let content = fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("Falha ao ler manifesto de integridade: {}", e))?;
+        let manifest: BackupMetadata = serde_json::from_str(&content)
+            .map_err(|e| format!("Manifesto JSON de backup corrompido: {}", e))?;
+        let matches = manifest.sha256_hash.eq_ignore_ascii_case(&actual_sha256);
+        if !matches {
+            return Err(
+                "Falha na verificação SHA-256: o arquivo de backup foi alterado ou corrompido."
+                    .to_string(),
+            );
+        }
+        Some(true)
+    } else {
+        None
+    };
+
+    let test_conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| format!("O arquivo selecionado não é um banco SQLite válido: {}", e))?;
+
+    let integrity_status: String = test_conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .map_err(|e| format!("Falha no PRAGMA integrity_check: {}", e))?;
+
+    if integrity_status != "ok" {
+        return Err(format!("Backup corrompido: {}", integrity_status));
+    }
+
+    for table in REQUIRED_TABLES {
+        let exists: i64 = test_conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                params![table],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if exists == 0 {
+            return Err(format!(
+                "Estrutura incompatível do Konnexy PDV: tabela obrigatória '{}' ausente.",
+                table
+            ));
+        }
+    }
+
+    let schema_version: i64 = test_conn
+        .query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let total_products: i64 = test_conn
+        .query_row("SELECT COUNT(*) FROM products", [], |r| r.get(0))
+        .unwrap_or(0);
+    let total_sales: i64 = test_conn
+        .query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0))
+        .unwrap_or(0);
+
+    Ok(BackupVerificationReport {
+        is_valid: true,
+        integrity_status,
+        sha256_hash: actual_sha256,
+        manifest_matched,
+        schema_version,
+        total_products,
+        total_sales,
+    })
+}
+
+/// Cria um snapshot atômico e validado via `VACUUM INTO ?1` (sem bloqueio de leitura do PDV).
+pub fn create_backup_from_conn(
+    conn: &Connection,
+    backup_dir: &Path,
+    prefix: &str,
+) -> Result<BackupMetadata, String> {
+    fs::create_dir_all(backup_dir).map_err(|e| e.to_string())?;
+
+    let now_clean = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f").to_string();
+    let filename = format!("{}_{}.kdb", prefix, now_clean);
+    let target_path = backup_dir.join(&filename);
+    let target_str = target_path
+        .to_str()
+        .ok_or_else(|| "Caminho de backup inválido.".to_string())?
+        .replace('\\', "/");
+
+    // VACUUM INTO parametrizado (seguro contra aspas no caminho e 100% consistente com WAL)
+    conn.execute("VACUUM INTO ?1", params![target_str])
+        .map_err(|e| format!("Falha no snapshot VACUUM INTO: {}", e))?;
+
+    // Validar o snapshot recém-criado antes de confirmar sucesso
+    let report = verify_backup_file(&target_path)?;
+
+    let size_bytes = fs::metadata(&target_path).map(|m| m.len()).unwrap_or(0);
+    let created_at = chrono::Local::now().to_rfc3339();
+
+    let meta = BackupMetadata {
+        filename,
+        filepath: target_str,
+        size_bytes,
+        sha256_hash: report.sha256_hash,
+        created_at,
+        total_products: report.total_products,
+        total_sales: report.total_sales,
+    };
+
+    let meta_json_path = target_path.with_extension("kdb.json");
+    let json_str = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+    fs::write(&meta_json_path, json_str).map_err(|e| e.to_string())?;
+
+    let audit_id = Uuid::new_v4().to_string();
+    let _ = conn.execute(
+        "INSERT INTO audit_logs (id, user_id, action, entity_name, entity_id, details_json, ip_or_terminal, created_at)
+         VALUES (?1, NULL, 'CREATE_BACKUP', 'backup', ?2, ?3, 'local', ?4)",
+        params![
+            audit_id,
+            meta.filename,
+            serde_json::json!({
+                "size_bytes": meta.size_bytes,
+                "sha256": meta.sha256_hash,
+                "products": meta.total_products,
+                "sales": meta.total_sales
+            })
+            .to_string(),
+            chrono::Utc::now().to_rfc3339()
+        ],
+    );
+
+    Ok(meta)
+}
+
+/// Restaura um backup validado diretamente na conexão SQLite ativa usando Online Backup API.
+/// Evita erro de file-lock no Windows, cria snapshot emergencial prévio e executa migrations pendentes.
+pub fn restore_backup_into_conn(
+    live_conn: &mut Connection,
+    backup_dir: &Path,
+    backup_file_path: &Path,
+) -> Result<BackupMetadata, String> {
+    // 1. Validar integridade, manifesto SHA-256 e tabelas obrigatórias ANTES de tocar na base ativa
+    let _report = verify_backup_file(backup_file_path)?;
+
+    // 2. Criar snapshot emergencial de segurança dos dados atuais antes da substituição
+    let emergency = create_backup_from_conn(live_conn, backup_dir, "pre_restore_konnexy")?;
+
+    // 3. Restaurar atomicamente via SQLite Online Backup API (source -> live_conn)
+    {
+        let source_conn = Connection::open_with_flags(backup_file_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| format!("Falha ao abrir backup para restauração: {}", e))?;
+
+        let backup = Backup::new(&source_conn, live_conn)
+            .map_err(|e| format!("Falha ao inicializar motor de restauração SQLite: {}", e))?;
+
+        backup
+            .run_to_completion(100, Duration::from_millis(5), None)
+            .map_err(|e| format!("Falha durante a cópia das páginas de restauração: {}", e))?;
+    }
+
+    // 4. Verificar integridade da base restaurada, consolidar WAL e aplicar migrations retrocompatíveis
+    let post_check: String = live_conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .map_err(|e| format!("Falha no integrity_check pós-restauração: {}", e))?;
+    if post_check != "ok" {
+        return Err(format!("Base restaurada inconsistente: {}", post_check));
+    }
+
+    let _ = live_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA foreign_keys = ON;");
+    migrations::run_migrations(live_conn)
+        .map_err(|e| format!("Falha ao atualizar schema da base restaurada: {}", e))?;
+
+    // 5. Registrar auditoria da restauração
+    let audit_id = Uuid::new_v4().to_string();
+    let _ = live_conn.execute(
+        "INSERT INTO audit_logs (id, user_id, action, entity_name, entity_id, details_json, ip_or_terminal, created_at)
+         VALUES (?1, NULL, 'RESTORE_BACKUP', 'backup', ?2, ?3, 'local', ?4)",
+        params![
+            audit_id,
+            backup_file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("backup.kdb"),
+            serde_json::json!({
+                "restored_from": backup_file_path.to_string_lossy(),
+                "emergency_backup": emergency.filename
+            })
+            .to_string(),
+            chrono::Utc::now().to_rfc3339()
+        ],
+    );
+
+    Ok(emergency)
 }
 
 #[tauri::command]
@@ -44,63 +270,17 @@ pub fn create_backup(
         _ => app_dir.join("backups"),
     };
 
-    fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
-
-    let now_clean = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let filename = format!("backup_konnexy_{}.kdb", now_clean);
-    let target_path = backup_dir.join(&filename);
-    let target_str = target_path
-        .to_str()
-        .ok_or_else(|| "Caminho de backup inválido".to_string())?
-        .replace('\\', "/");
-
-    let (prod_count, sales_count) = {
-        let conn = db.conn.lock().map_err(|e| e.to_string())?;
-
-        // 1. Executar snapshot consistente e atômico via VACUUM INTO
-        conn.execute(&format!("VACUUM INTO '{}'", target_str), [])
-            .map_err(|e| format!("Falha no snapshot VACUUM INTO: {}", e))?;
-
-        let prods: i64 = conn
-            .query_row("SELECT COUNT(*) FROM products", [], |r| r.get(0))
-            .unwrap_or(0);
-        let sales: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sales", [], |r| r.get(0))
-            .unwrap_or(0);
-
-        (prods, sales)
-    };
-
-    // 2. Calcular hash SHA-256 e tamanho
-    let size_bytes = fs::metadata(&target_path)
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let sha256_hash = compute_file_sha256(&target_path)?;
-    let created_at = chrono::Local::now().to_rfc3339();
-
-    let meta = BackupMetadata {
-        filename,
-        filepath: target_str,
-        size_bytes,
-        sha256_hash,
-        created_at,
-        total_products: prod_count,
-        total_sales: sales_count,
-    };
-
-    // Salvar arquivo de manifesto JSON ao lado do backup
-    let meta_json_path = target_path.with_extension("kdb.json");
-    if let Ok(json_str) = serde_json::to_string_pretty(&meta) {
-        let _ = fs::write(meta_json_path, json_str);
-    }
-
-    Ok(meta)
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    create_backup_from_conn(&conn, &backup_dir, "backup_konnexy")
 }
 
 #[tauri::command]
-pub fn list_backups(
-    app_handle: tauri::AppHandle,
-) -> Result<Vec<BackupMetadata>, String> {
+pub fn verify_backup_integrity(backup_file_path: String) -> Result<BackupVerificationReport, String> {
+    verify_backup_file(&PathBuf::from(backup_file_path))
+}
+
+#[tauri::command]
+pub fn list_backups(app_handle: tauri::AppHandle) -> Result<Vec<BackupMetadata>, String> {
     use tauri::Manager;
 
     let app_dir = app_handle
@@ -114,7 +294,6 @@ pub fn list_backups(
     }
 
     let mut list = Vec::new();
-
     let entries = fs::read_dir(&backup_dir).map_err(|e| e.to_string())?;
     for entry in entries.flatten() {
         let path = entry.path();
@@ -129,8 +308,11 @@ pub fn list_backups(
                 }
             }
 
-            // Fallback: ler metadados diretamente do arquivo
-            let filename = path.file_name().and_then(|f| f.to_str()).unwrap_or("backup.kdb").to_string();
+            let filename = path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or("backup.kdb")
+                .to_string();
             let size_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             let sha256_hash = compute_file_sha256(&path).unwrap_or_default();
             let filepath = path.to_str().unwrap_or("").replace('\\', "/");
@@ -159,58 +341,14 @@ pub fn validate_and_restore_backup(
 ) -> Result<bool, String> {
     use tauri::Manager;
 
-    let path = PathBuf::from(&backup_file_path);
-    if !path.exists() {
-        return Err("O arquivo de backup especificado não existe".to_string());
-    }
-
-    // 1. Validar integridade física do SQLite no arquivo de backup
-    {
-        let test_conn = Connection::open_with_flags(
-            &path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(|e| format!("O arquivo selecionado não é um banco SQLite válido: {}", e))?;
-
-        let integrity_result: String = test_conn
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-            .map_err(|e| format!("Falha no teste de integridade SQLite: {}", e))?;
-
-        if integrity_result != "ok" {
-            return Err(format!("O backup está corrompido: {}", integrity_result));
-        }
-
-        // Verificar presença de tabelas essenciais
-        let has_products: i64 = test_conn
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='products'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-
-        if has_products == 0 {
-            return Err("O backup não possui a estrutura compatível do Konnexy PDV".to_string());
-        }
-    }
-
-    // 2. Criar backup emergencial antes da restauração
-    let _ = create_backup(db, app_handle.clone(), None);
-
-    // 3. Executar restauração segura copiando o arquivo validado para o banco principal
     let app_dir = app_handle
         .path()
         .app_data_dir()
         .unwrap_or_else(|_| PathBuf::from("./data"));
+    let backup_dir = app_dir.join("backups");
 
-    let active_db = app_dir.join("pdv_core.db");
-
-    // Limpar arquivos WAL e SHM auxiliares se existirem
-    let _ = fs::remove_file(app_dir.join("pdv_core.db-wal"));
-    let _ = fs::remove_file(app_dir.join("pdv_core.db-shm"));
-
-    fs::copy(&path, &active_db)
-        .map_err(|e| format!("Erro ao restaurar arquivo do banco de dados: {}", e))?;
+    let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+    restore_backup_into_conn(&mut conn, &backup_dir, &PathBuf::from(backup_file_path))?;
 
     Ok(true)
 }

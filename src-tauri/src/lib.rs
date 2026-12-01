@@ -100,6 +100,7 @@ pub fn run() {
             // Comandos de Backup e Restauração Segura (Fase 5)
             commands::backup::create_backup,
             commands::backup::list_backups,
+            commands::backup::verify_backup_integrity,
             commands::backup::validate_and_restore_backup,
             // Comandos de Sincronização Offline-First (Fase 5)
             commands::sync::get_sync_status,
