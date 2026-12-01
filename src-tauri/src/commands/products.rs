@@ -594,3 +594,152 @@ pub fn list_stock_movements(
 
     Ok(results)
 }
+
+pub fn delete_product_in_conn(
+    conn: &mut Connection,
+    product_id: &str,
+) -> Result<bool, String> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    let (name, sku, barcode): (String, Option<String>, Option<String>) = tx
+        .query_row(
+            "SELECT name, sku, barcode FROM products WHERE id = ?1 AND deleted_at IS NULL",
+            params![product_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(|_| "Produto não encontrado ou já excluído.".to_string())?;
+
+    // Soft-delete preserva histórico de vendas e movimentações de estoque e libera SKU/código de barras
+    tx.execute(
+        "UPDATE products
+         SET active = 0, deleted_at = ?1, sku = NULL, barcode = NULL, updated_at = ?1
+         WHERE id = ?2",
+        params![now, product_id],
+    )
+    .map_err(|e| format!("Erro ao excluir produto: {}", e))?;
+
+    tx.execute(
+        "UPDATE product_variants
+         SET active = 0, deleted_at = ?1, sku = NULL, barcode = NULL, updated_at = ?1
+         WHERE product_id = ?2 AND deleted_at IS NULL",
+        params![now, product_id],
+    )
+    .map_err(|e| format!("Erro ao excluir variantes do produto: {}", e))?;
+
+    let actor_user_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM users WHERE deleted_at IS NULL ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+
+    let audit_id = Uuid::new_v4().to_string();
+    let _ = tx.execute(
+        "INSERT INTO audit_logs (id, user_id, action, entity_name, entity_id, details_json, ip_or_terminal, created_at)
+         VALUES (?1, ?2, 'DELETE_PRODUCT', 'products', ?3, ?4, 'local', ?5)",
+        params![
+            audit_id,
+            actor_user_id,
+            product_id,
+            serde_json::json!({ "name": name, "sku": sku, "barcode": barcode }).to_string(),
+            now
+        ],
+    );
+
+    let sync_id = Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO sync_queue (id, entity_name, entity_id, operation, payload_json, attempts, status, created_at)
+         VALUES (?1, 'products', ?2, 'DELETE', ?3, 0, 'pending', ?4)",
+        params![
+            sync_id,
+            product_id,
+            serde_json::json!({ "id": product_id, "name": name, "deleted_at": now }).to_string(),
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn delete_product(
+    db: State<'_, DatabaseManager>,
+    product_id: String,
+) -> Result<bool, String> {
+    let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+    delete_product_in_conn(&mut conn, &product_id)
+}
+
+pub fn delete_variant_in_conn(
+    conn: &mut Connection,
+    variant_id: &str,
+) -> Result<bool, String> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    let (product_id, name): (String, String) = tx
+        .query_row(
+            "SELECT product_id, name FROM product_variants WHERE id = ?1 AND deleted_at IS NULL",
+            params![variant_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| "Variante não encontrada ou já excluída.".to_string())?;
+
+    tx.execute(
+        "UPDATE product_variants
+         SET active = 0, deleted_at = ?1, sku = NULL, barcode = NULL, updated_at = ?1
+         WHERE id = ?2",
+        params![now, variant_id],
+    )
+    .map_err(|e| format!("Erro ao excluir variante: {}", e))?;
+
+    let actor_user_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM users WHERE deleted_at IS NULL ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+
+    let audit_id = Uuid::new_v4().to_string();
+    let _ = tx.execute(
+        "INSERT INTO audit_logs (id, user_id, action, entity_name, entity_id, details_json, ip_or_terminal, created_at)
+         VALUES (?1, ?2, 'DELETE_VARIANT', 'product_variants', ?3, ?4, 'local', ?5)",
+        params![
+            audit_id,
+            actor_user_id,
+            variant_id,
+            serde_json::json!({ "product_id": product_id, "name": name }).to_string(),
+            now
+        ],
+    );
+
+    let sync_id = Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO sync_queue (id, entity_name, entity_id, operation, payload_json, attempts, status, created_at)
+         VALUES (?1, 'product_variants', ?2, 'DELETE', ?3, 0, 'pending', ?4)",
+        params![
+            sync_id,
+            variant_id,
+            serde_json::json!({ "id": variant_id, "product_id": product_id, "deleted_at": now }).to_string(),
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn delete_variant(
+    db: State<'_, DatabaseManager>,
+    variant_id: String,
+) -> Result<bool, String> {
+    let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+    delete_variant_in_conn(&mut conn, &variant_id)
+}

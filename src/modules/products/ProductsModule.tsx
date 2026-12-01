@@ -8,7 +8,9 @@ import {
   ChevronRight,
   Scale,
   Package,
-  Check
+  Check,
+  Trash2,
+  AlertTriangle
 } from "lucide-react";
 import { Card } from "../../design-system/components/Card";
 import { Button } from "../../design-system/components/Button";
@@ -20,7 +22,9 @@ import {
   CategoryItem, 
   listProductsIpc, 
   createProductIpc, 
+  deleteProductIpc,
   createVariantIpc, 
+  deleteVariantIpc,
   listCategoriesIpc 
 } from "../../services/products";
 
@@ -54,6 +58,13 @@ export const ProductsModule: React.FC = () => {
   const [variantBarcode, setVariantBarcode] = useState("");
   const [variantSaleInput, setVariantSaleInput] = useState("");
   const [variantStock, setVariantStock] = useState("5");
+
+  // Modal de Confirmação de Exclusão
+  const [deleteTarget, setDeleteTarget] = useState<{
+    type: "product" | "variant";
+    id: string;
+    name: string;
+  } | null>(null);
 
   const loadAll = async () => {
     try {
@@ -144,6 +155,29 @@ export const ProductsModule: React.FC = () => {
       setTimeout(() => setFeedback(null), 3500);
     } catch (err: unknown) {
       setErrorMsg(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao cadastrar variante");
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setIsSaving(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      if (deleteTarget.type === "product") {
+        await deleteProductIpc(deleteTarget.id);
+        setFeedback(`Produto '${deleteTarget.name}' excluído com sucesso!`);
+      } else {
+        await deleteVariantIpc(deleteTarget.id);
+        setFeedback(`Variante '${deleteTarget.name}' excluída com sucesso!`);
+      }
+      setDeleteTarget(null);
+      await loadAll();
+      setTimeout(() => setFeedback(null), 3500);
+    } catch (err: unknown) {
+      setErrorMsg(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao excluir item");
     } finally {
       setIsSaving(false);
     }
@@ -271,14 +305,24 @@ export const ProductsModule: React.FC = () => {
                         {p.current_stock} {p.unit_type.toLowerCase()}
                       </td>
                       <td className="py-3 px-4 text-right">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => setVariantModalProduct(p)}
-                          className="text-xs gap-1"
-                        >
-                          <Plus className="w-3 h-3" /> Variante
-                        </Button>
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setVariantModalProduct(p)}
+                            className="text-xs gap-1"
+                          >
+                            <Plus className="w-3 h-3" /> Variante
+                          </Button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget({ type: "product", id: p.id, name: p.name })}
+                            title="Excluir produto"
+                            className="p-2 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
 
@@ -306,7 +350,16 @@ export const ProductsModule: React.FC = () => {
                           <td className="py-2.5 px-4 font-semibold text-slate-600 dark:text-slate-300">
                             {v.current_stock} un
                           </td>
-                          <td></td>
+                          <td className="py-2.5 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget({ type: "variant", id: v.id, name: `${p.name} — ${v.name}` })}
+                              title="Excluir variante"
+                              className="p-1.5 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
                         </tr>
                       ))}
                   </React.Fragment>
@@ -500,6 +553,37 @@ export const ProductsModule: React.FC = () => {
                 </Button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Confirmação de Exclusão */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl max-w-md w-full p-6">
+            <h3 className="font-bold text-lg text-rose-600 flex items-center gap-2 mb-2">
+              <AlertTriangle className="w-5 h-5" />
+              Confirmar Exclusão
+            </h3>
+            <p className="text-sm text-slate-600 dark:text-slate-300 mb-4">
+              Deseja excluir {deleteTarget.type === "product" ? "o produto" : "a variante"}{" "}
+              <strong>{deleteTarget.name}</strong>?
+              {deleteTarget.type === "product" &&
+                " As variantes vinculadas também serão removidas do catálogo, preservando o histórico de vendas."}
+            </p>
+            <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+              <Button type="button" variant="outline" onClick={() => setDeleteTarget(null)}>
+                Cancelar
+              </Button>
+              <Button
+                type="button"
+                isLoading={isSaving}
+                onClick={handleConfirmDelete}
+                className="bg-rose-600 hover:bg-rose-700 text-white"
+              >
+                Excluir
+              </Button>
+            </div>
           </div>
         </div>
       )}

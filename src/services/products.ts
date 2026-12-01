@@ -345,3 +345,26 @@ export async function listStockMovementsIpc(productId?: string): Promise<StockMo
   }
   return mockMovements;
 }
+
+export async function deleteProductIpc(productId: string): Promise<boolean> {
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<boolean>("delete_product", { productId });
+  }
+
+  mockProducts = mockProducts.filter((p) => p.id !== productId);
+  return true;
+}
+
+export async function deleteVariantIpc(variantId: string): Promise<boolean> {
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<boolean>("delete_variant", { variantId });
+  }
+
+  mockProducts = mockProducts.map((p) => ({
+    ...p,
+    variants: p.variants.filter((v) => v.id !== variantId),
+  }));
+  return true;
+}

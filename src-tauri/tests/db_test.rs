@@ -1,5 +1,7 @@
 use konnexy_pdv_core_lib::auth::verify_password;
-use konnexy_pdv_core_lib::commands::products::{create_product_in_conn, CreateProductPayload};
+use konnexy_pdv_core_lib::commands::products::{
+    create_product_in_conn, delete_product_in_conn, CreateProductPayload,
+};
 use konnexy_pdv_core_lib::db::migrations::run_migrations;
 use rusqlite::Connection;
 
@@ -79,4 +81,12 @@ fn test_migrations_create_tables_and_indices() {
     .expect("Cadastro de produto com estoque inicial deve respeitar FK de users");
     assert_eq!(prod.current_stock, 10.0);
     assert_eq!(prod.sku, None);
+
+    // Validar exclusão (soft-delete) preservando histórico de movimentações
+    let deleted = delete_product_in_conn(&mut conn, &prod.id).expect("Exclusão de produto deve concluir");
+    assert!(deleted);
+    let active_after: i64 = conn
+        .query_row("SELECT COUNT(*) FROM products WHERE id = ?1 AND deleted_at IS NULL", [&prod.id], |r| r.get(0))
+        .unwrap();
+    assert_eq!(active_after, 0);
 }

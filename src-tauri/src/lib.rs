@@ -42,7 +42,9 @@ pub fn run() {
             commands::products::create_category,
             commands::products::list_products,
             commands::products::create_product,
+            commands::products::delete_product,
             commands::products::create_variant,
+            commands::products::delete_variant,
             commands::products::record_stock_movement,
             commands::products::list_stock_movements,
             // Comandos de Caixa e Sessões (Fase 3)
