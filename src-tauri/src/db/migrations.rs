@@ -516,5 +516,43 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    if current_version < 6 {
+        let tx = conn.transaction()?;
+
+        tx.execute_batch(
+            "
+            -- Migration 6: suporte opcional a sincronização bidirecional multi-caixas (pull idempotente + conflitos explícitos)
+            ALTER TABLE sync_settings ADD COLUMN multi_terminal_enabled INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE sync_settings ADD COLUMN last_pull_cursor TEXT NOT NULL DEFAULT '';
+
+            CREATE TABLE IF NOT EXISTS sync_applied_events (
+                event_id TEXT PRIMARY KEY NOT NULL,
+                source_installation_id TEXT NOT NULL,
+                entity_name TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_conflicts (
+                id TEXT PRIMARY KEY NOT NULL,
+                event_id TEXT NOT NULL,
+                entity_name TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                conflict_reason TEXT NOT NULL,
+                remote_payload_json TEXT NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_sync_conflicts_resolved ON sync_conflicts(resolved, created_at DESC);
+
+            INSERT INTO schema_migrations (version, applied_at)
+            VALUES (6, datetime('now'));
+            "
+        )?;
+
+        tx.commit()?;
+    }
+
     Ok(())
 }

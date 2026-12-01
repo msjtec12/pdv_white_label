@@ -158,6 +158,18 @@ function createTestSqlHarness() {
       syncEvents.set(key, { company_id, installation_id, event_id, payload: JSON.parse(payload), received_at: new Date().toISOString() });
       return [{ event_id }];
     }
+    if (query.startsWith('SELECT event_id, installation_id, payload, received_at FROM sync_events')) {
+      const companyId = values[0];
+      const selfInstallationId = values[1];
+      const hasSince = query.includes('received_at >');
+      const sinceIso = hasSince ? values[2] : null;
+      const limit = hasSince ? values[3] : values[2];
+      return [...syncEvents.values()]
+        .filter((e) => e.company_id === companyId && e.installation_id !== selfInstallationId)
+        .filter((e) => !sinceIso || Date.parse(e.received_at) > Date.parse(sinceIso))
+        .sort((a, b) => a.received_at.localeCompare(b.received_at))
+        .slice(0, limit);
+    }
     if (query.startsWith('SELECT COUNT(*)::int AS total_events')) {
       const count = [...syncEvents.values()].filter((e) => e.company_id === values[0] && e.installation_id === values[1]).length;
       return [{ total_events: count, last_received_at: null }];
@@ -372,6 +384,37 @@ test('Gateway -> Core (PDV_CORE_URL) full commercial flow: CSRF, scrypt login, E
     const replayJson = await replaySync.json();
     assert.deepEqual(replayJson.accepted_ids, []);
     assert.deepEqual(replayJson.duplicate_ids, [eventId]);
+
+    // 6b. Multi-Caixa (GET /api/sync/events): Caixa 02 recebe evento do Caixa 01; Caixa 01 não recebe o próprio evento
+    const inst2Res = await fetch(`${gateway.url}/api/admin/installations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-PDV-Request': '1', Cookie: sessionCookie },
+      body: JSON.stringify({ company_id: companyId, machine_id: 'KNX-4444-5555-6666', label: 'Caixa 02' }),
+    });
+    assert.equal(inst2Res.status, 201);
+    const { id: installation2Id } = await inst2Res.json();
+
+    const token2Res = await fetch(`${gateway.url}/api/admin/installations/${installation2Id}/sync-token`, {
+      method: 'POST',
+      headers: { 'X-PDV-Request': '1', Cookie: sessionCookie },
+    });
+    const { sync_token: syncToken2 } = await token2Res.json();
+
+    const pullCaixa1 = await fetch(`${gateway.url}/api/sync/events`, {
+      headers: { Authorization: `Bearer ${syncToken}` },
+    });
+    assert.equal(pullCaixa1.status, 200);
+    const pullCaixa1Json = await pullCaixa1.json();
+    assert.equal(pullCaixa1Json.events.length, 0);
+
+    const pullCaixa2 = await fetch(`${gateway.url}/api/sync/events`, {
+      headers: { Authorization: `Bearer ${syncToken2}` },
+    });
+    assert.equal(pullCaixa2.status, 200);
+    const pullCaixa2Json = await pullCaixa2.json();
+    assert.equal(pullCaixa2Json.events.length, 1);
+    assert.equal(pullCaixa2Json.events[0].event_id, eventId);
+    assert.equal(pullCaixa2Json.events[0].source_installation_id, installationId);
 
     // 7. Logout invalida sessão
     const logoutRes = await fetch(`${gateway.url}/api/admin/logout`, {

@@ -30,7 +30,31 @@ pub struct SyncSettingsView {
     pub installation_id: String,
     pub has_token: bool,
     pub enabled: bool,
+    pub multi_terminal_enabled: bool,
+    pub last_pull_cursor: String,
     pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct SyncConflictItem {
+    pub id: String,
+    pub event_id: String,
+    pub entity_name: String,
+    pub entity_id: String,
+    pub conflict_reason: String,
+    pub remote_payload_json: String,
+    pub resolved: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PullSyncResult {
+    pub fetched_count: i64,
+    pub applied_count: i64,
+    pub skipped_count: i64,
+    pub conflicts_count: i64,
+    pub next_cursor: String,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -38,9 +62,12 @@ pub struct SyncStatusOverview {
     pub pending_count: i64,
     pub completed_count: i64,
     pub failed_count: i64,
+    pub unresolved_conflicts_count: i64,
     pub last_sync_at: Option<String>,
+    pub last_pull_cursor: String,
     pub is_online: bool,
     pub is_configured: bool,
+    pub multi_terminal_enabled: bool,
     pub api_url: String,
     pub recent_items: Vec<SyncQueueItem>,
 }
@@ -54,17 +81,40 @@ struct RemoteSyncResponse {
     duplicate_ids: Vec<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct RemotePullEnvelope {
+    event_id: String,
+    source_installation_id: String,
+    payload: serde_json::Value,
+    received_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemotePullResponse {
+    ok: bool,
+    #[serde(default)]
+    events: Vec<RemotePullEnvelope>,
+    #[serde(default)]
+    next_cursor: String,
+    #[serde(default)]
+    has_more: bool,
+}
+
 struct StoredSyncConfig {
     api_url: String,
     installation_id: String,
     sync_token: String,
     enabled: bool,
+    multi_terminal_enabled: bool,
+    last_pull_cursor: String,
     updated_at: Option<String>,
 }
 
 fn load_stored_sync_config(conn: &Connection) -> StoredSyncConfig {
     conn.query_row(
-        "SELECT api_url, installation_id, sync_token, enabled, updated_at FROM sync_settings WHERE id = 1",
+        "SELECT api_url, installation_id, sync_token, enabled,
+                COALESCE(multi_terminal_enabled, 0), COALESCE(last_pull_cursor, ''), updated_at
+         FROM sync_settings WHERE id = 1",
         [],
         |r| {
             Ok(StoredSyncConfig {
@@ -72,7 +122,9 @@ fn load_stored_sync_config(conn: &Connection) -> StoredSyncConfig {
                 installation_id: r.get(1)?,
                 sync_token: r.get(2)?,
                 enabled: r.get::<_, i64>(3)? != 0,
-                updated_at: r.get(4).ok(),
+                multi_terminal_enabled: r.get::<_, i64>(4)? != 0,
+                last_pull_cursor: r.get(5)?,
+                updated_at: r.get(6).ok(),
             })
         },
     )
@@ -81,6 +133,8 @@ fn load_stored_sync_config(conn: &Connection) -> StoredSyncConfig {
         installation_id: String::new(),
         sync_token: String::new(),
         enabled: false,
+        multi_terminal_enabled: false,
+        last_pull_cursor: String::new(),
         updated_at: None,
     })
 }
@@ -94,7 +148,6 @@ pub fn normalize_event_uuid(raw_id: &str) -> String {
     if let Ok(u) = Uuid::parse_str(stripped) {
         return u.to_string();
     }
-    // Fallback determinístico em formato UUID v4-like a partir do SHA-256 do ID legado
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(raw_id.as_bytes());
     let mut bytes = [0u8; 16];
@@ -153,7 +206,6 @@ pub fn process_sync_queue_in_conn(
         return Err("A URL da API remota deve iniciar com https:// ou http://.".to_string());
     }
 
-    // Buscar lote de registros pendentes em ordem cronológica
     let pending_items: Vec<SyncQueueItem> = {
         let mut stmt = conn
             .prepare(
@@ -189,7 +241,6 @@ pub fn process_sync_queue_in_conn(
         return Ok(0);
     }
 
-    // Montar lote JSON com event_id UUID idempotente
     let mut uuid_to_local_id: Vec<(String, String, i64)> = Vec::with_capacity(pending_items.len());
     let mut events_json: Vec<serde_json::Value> = Vec::with_capacity(pending_items.len());
 
@@ -290,6 +341,381 @@ pub fn process_sync_queue_in_conn(
     }
 }
 
+/// Pull bidirecional opcional para lojas multi-caixas (`GET /api/sync/events`).
+/// Aplica alterações de catálogo e deltas de estoque de outros terminais da mesma empresa
+/// com idempotência estrita (`sync_applied_events`) e registro explícito de conflitos (`sync_conflicts`).
+pub fn pull_remote_sync_events_in_conn(
+    conn: &mut Connection,
+    remote_url_override: Option<String>,
+    token_override: Option<String>,
+) -> Result<PullSyncResult, String> {
+    let stored = load_stored_sync_config(conn);
+
+    let is_override = remote_url_override.is_some() && token_override.is_some();
+    if !is_override && !stored.multi_terminal_enabled {
+        return Err(
+            "O Modo Multi-Caixa está desativado neste terminal. Ative-o nas configurações de sincronização quando utilizar múltiplos caixas."
+                .to_string(),
+        );
+    }
+
+    let api_url = remote_url_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(stored.api_url);
+    let token = token_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(stored.sync_token);
+
+    if api_url.is_empty() || token.is_empty() {
+        return Err("Sincronização remota não configurada.".to_string());
+    }
+
+    let mut endpoint = format!("{}/api/sync/events?limit=100", api_url.trim_end_matches('/'));
+    if !stored.last_pull_cursor.trim().is_empty() {
+        endpoint.push_str(&format!("&since={}", stored.last_pull_cursor.trim()));
+    }
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .build();
+
+    let resp = agent
+        .get(&endpoint)
+        .set("Authorization", &format!("Bearer {}", token))
+        .set("Accept", "application/json")
+        .call()
+        .map_err(|e| format!("Falha ao baixar eventos de outros caixas: {}", e))?;
+
+    let parsed: RemotePullResponse = resp
+        .into_json()
+        .map_err(|e| format!("Resposta inválida do pull multi-caixas: {}", e))?;
+
+    if !parsed.ok {
+        return Err("A API remota recusou a consulta de pull multi-caixas.".to_string());
+    }
+
+    let fetched_count = parsed.events.len() as i64;
+    let mut applied_count: i64 = 0;
+    let mut skipped_count: i64 = 0;
+    let mut conflicts_count: i64 = 0;
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    let actor_user_id: String = tx
+        .query_row(
+            "SELECT id FROM users WHERE deleted_at IS NULL ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|_| "usr-admin-01".to_string());
+
+    for ev in &parsed.events {
+        // 1. Idempotência estrita: nunca reaplicar o mesmo event_id duas vezes
+        let already: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM sync_applied_events WHERE event_id = ?1",
+                params![ev.event_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if already > 0 {
+            skipped_count += 1;
+            continue;
+        }
+
+        let entity_name = ev
+            .payload
+            .get("entity_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        let entity_id = ev
+            .payload
+            .get("entity_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let operation = ev
+            .payload
+            .get("operation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("UPDATE");
+        let data = ev.payload.get("data").unwrap_or(&serde_json::Value::Null);
+
+        match (entity_name, operation) {
+            ("products", "INSERT") | ("products", "UPDATE") => {
+                if let Some(name) = data.get("name").and_then(|v| v.as_str()) {
+                    let exists: i64 = tx
+                        .query_row("SELECT COUNT(*) FROM products WHERE id = ?1", params![entity_id], |r| r.get(0))
+                        .unwrap_or(0);
+                    let sku = data.get("sku").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                    let barcode = data.get("barcode").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                    let unit_type = data.get("unit_type").and_then(|v| v.as_str()).unwrap_or("UN");
+                    let cost_cents = data.get("cost_price_cents").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let sale_cents = data.get("sale_price_cents").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let min_stock = data.get("min_stock").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let allow_frac = data.get("allow_fractional").and_then(|v| v.as_bool()).unwrap_or(false) as i64;
+                    let active = data.get("active").and_then(|v| v.as_bool()).unwrap_or(true) as i64;
+
+                    if exists == 0 {
+                        let initial_stock = data.get("current_stock").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let res = tx.execute(
+                            "INSERT INTO products (
+                                id, name, sku, barcode, unit_type, cost_price_cents, sale_price_cents,
+                                min_stock, current_stock, allow_fractional, active, created_at, updated_at
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                            params![
+                                entity_id, name, sku, barcode, unit_type, cost_cents, sale_cents,
+                                min_stock, initial_stock, allow_frac, active, now
+                            ],
+                        );
+                        if let Err(err) = res {
+                            conflicts_count += 1;
+                            let _ = tx.execute(
+                                "INSERT INTO sync_conflicts (id, event_id, entity_name, entity_id, conflict_reason, remote_payload_json, resolved, created_at)
+                                 VALUES (?1, ?2, 'products', ?3, ?4, ?5, 0, ?6)",
+                                params![
+                                    Uuid::new_v4().to_string(),
+                                    ev.event_id,
+                                    entity_id,
+                                    format!("Conflito ao replicar cadastro de produto (SKU/EAN duplicado): {}", err),
+                                    ev.payload.to_string(),
+                                    now
+                                ],
+                            );
+                        }
+                    } else {
+                        // Em UPDATE, atualizamos catálogo/preço preservando o estoque local (ajustado por deltas)
+                        let res = tx.execute(
+                            "UPDATE products
+                             SET name = ?1, sku = ?2, barcode = ?3, unit_type = ?4,
+                                 cost_price_cents = ?5, sale_price_cents = ?6, min_stock = ?7,
+                                 allow_fractional = ?8, active = ?9, updated_at = ?10
+                             WHERE id = ?11",
+                            params![
+                                name, sku, barcode, unit_type, cost_cents, sale_cents,
+                                min_stock, allow_frac, active, now, entity_id
+                            ],
+                        );
+                        if let Err(err) = res {
+                            conflicts_count += 1;
+                            let _ = tx.execute(
+                                "INSERT INTO sync_conflicts (id, event_id, entity_name, entity_id, conflict_reason, remote_payload_json, resolved, created_at)
+                                 VALUES (?1, ?2, 'products', ?3, ?4, ?5, 0, ?6)",
+                                params![
+                                    Uuid::new_v4().to_string(),
+                                    ev.event_id,
+                                    entity_id,
+                                    format!("Conflito ao atualizar produto remoto: {}", err),
+                                    ev.payload.to_string(),
+                                    now
+                                ],
+                            );
+                        }
+                    }
+                }
+            }
+            ("products", "DELETE") => {
+                let _ = tx.execute(
+                    "UPDATE products SET active = 0, deleted_at = ?1, sku = NULL, barcode = NULL, updated_at = ?1 WHERE id = ?2",
+                    params![now, entity_id],
+                );
+            }
+            ("product_variants", "UPDATE") => {
+                if let Some(name) = data.get("name").and_then(|v| v.as_str()) {
+                    let sku = data.get("sku").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                    let barcode = data.get("barcode").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                    let cost_cents = data.get("cost_price_cents").and_then(|v| v.as_i64());
+                    let sale_cents = data.get("sale_price_cents").and_then(|v| v.as_i64());
+                    let min_stock = data.get("min_stock").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let active = data.get("active").and_then(|v| v.as_bool()).unwrap_or(true) as i64;
+                    let _ = tx.execute(
+                        "UPDATE product_variants
+                         SET name = ?1, sku = ?2, barcode = ?3, cost_price_cents = ?4,
+                             sale_price_cents = ?5, min_stock = ?6, active = ?7, updated_at = ?8
+                         WHERE id = ?9",
+                        params![name, sku, barcode, cost_cents, sale_cents, min_stock, active, now, entity_id],
+                    );
+                }
+            }
+            ("product_variants", "DELETE") => {
+                let _ = tx.execute(
+                    "UPDATE product_variants SET active = 0, deleted_at = ?1, sku = NULL, barcode = NULL, updated_at = ?1 WHERE id = ?2",
+                    params![now, entity_id],
+                );
+            }
+            ("sales", "INSERT") => {
+                // Baixa de estoque por delta proveniente de venda em outro terminal
+                if let Some(items) = data.get("items").and_then(|v| v.as_array()) {
+                    let sale_num = data.get("sale_number").and_then(|v| v.as_i64()).unwrap_or(0);
+                    for it in items {
+                        let pid = it.get("product_id").and_then(|v| v.as_str()).unwrap_or("");
+                        let vid = it.get("variant_id").and_then(|v| v.as_str());
+                        let qty = it.get("quantity").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        if pid.is_empty() || qty <= 0.0 {
+                            continue;
+                        }
+
+                        if let Ok(prev_stock) = tx.query_row::<f64, _, _>(
+                            "SELECT current_stock FROM products WHERE id = ?1",
+                            params![pid],
+                            |r| r.get(0),
+                        ) {
+                            let new_stock = prev_stock - qty;
+                            let _ = tx.execute(
+                                "UPDATE products SET current_stock = ?1, updated_at = ?2 WHERE id = ?3",
+                                params![new_stock, now, pid],
+                            );
+
+                            if let Some(var_id) = vid {
+                                if let Ok(v_prev) = tx.query_row::<f64, _, _>(
+                                    "SELECT current_stock FROM product_variants WHERE id = ?1",
+                                    params![var_id],
+                                    |r| r.get(0),
+                                ) {
+                                    let _ = tx.execute(
+                                        "UPDATE product_variants SET current_stock = ?1, updated_at = ?2 WHERE id = ?3",
+                                        params![v_prev - qty, now, var_id],
+                                    );
+                                }
+                            }
+
+                            let _ = tx.execute(
+                                "INSERT INTO stock_movements (id, product_id, variant_id, sale_id, type, quantity, previous_stock, new_stock, reason, user_id, created_at)
+                                 VALUES (?1, ?2, ?3, NULL, 'sale', ?4, ?5, ?6, ?7, ?8, ?9)",
+                                params![
+                                    Uuid::new_v4().to_string(),
+                                    pid,
+                                    vid,
+                                    qty,
+                                    prev_stock,
+                                    new_stock,
+                                    format!("Sync multi-caixa (Venda #{} / terminal {})", sale_num, &ev.source_installation_id.chars().take(8).collect::<String>()),
+                                    actor_user_id,
+                                    now
+                                ],
+                            );
+
+                            // Regra explícita de conflito offline multi-caixa: estoque negativo gera conflito auditável
+                            if new_stock < -1e-6 {
+                                conflicts_count += 1;
+                                let _ = tx.execute(
+                                    "INSERT INTO sync_conflicts (id, event_id, entity_name, entity_id, conflict_reason, remote_payload_json, resolved, created_at)
+                                     VALUES (?1, ?2, 'products', ?3, ?4, ?5, 0, ?6)",
+                                    params![
+                                        Uuid::new_v4().to_string(),
+                                        ev.event_id,
+                                        pid,
+                                        format!(
+                                            "Conflito de estoque offline multi-caixa: venda simultânea resultou em saldo negativo ({:.3}). Reconciliar inventário.",
+                                            new_stock
+                                        ),
+                                        ev.payload.to_string(),
+                                        now
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            ("sales", "UPDATE") => {
+                // Estorno de estoque por cancelamento de venda em outro terminal
+                let status = data.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if status == "canceled" {
+                    if let Some(items) = data.get("items").and_then(|v| v.as_array()) {
+                        let sale_num = data.get("sale_number").and_then(|v| v.as_i64()).unwrap_or(0);
+                        for it in items {
+                            let pid = it.get("product_id").and_then(|v| v.as_str()).unwrap_or("");
+                            let vid = it.get("variant_id").and_then(|v| v.as_str());
+                            let qty = it.get("quantity").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                            if pid.is_empty() || qty <= 0.0 {
+                                continue;
+                            }
+
+                            if let Ok(prev_stock) = tx.query_row::<f64, _, _>(
+                                "SELECT current_stock FROM products WHERE id = ?1",
+                                params![pid],
+                                |r| r.get(0),
+                            ) {
+                                let new_stock = prev_stock + qty;
+                                let _ = tx.execute(
+                                    "UPDATE products SET current_stock = ?1, updated_at = ?2 WHERE id = ?3",
+                                    params![new_stock, now, pid],
+                                );
+                                if let Some(var_id) = vid {
+                                    if let Ok(v_prev) = tx.query_row::<f64, _, _>(
+                                        "SELECT current_stock FROM product_variants WHERE id = ?1",
+                                        params![var_id],
+                                        |r| r.get(0),
+                                    ) {
+                                        let _ = tx.execute(
+                                            "UPDATE product_variants SET current_stock = ?1, updated_at = ?2 WHERE id = ?3",
+                                            params![v_prev + qty, now, var_id],
+                                        );
+                                    }
+                                }
+                                let _ = tx.execute(
+                                    "INSERT INTO stock_movements (id, product_id, variant_id, sale_id, type, quantity, previous_stock, new_stock, reason, user_id, created_at)
+                                     VALUES (?1, ?2, ?3, NULL, 'cancel_sale', ?4, ?5, ?6, ?7, ?8, ?9)",
+                                    params![
+                                        Uuid::new_v4().to_string(),
+                                        pid,
+                                        vid,
+                                        qty,
+                                        prev_stock,
+                                        new_stock,
+                                        format!("Sync multi-caixa (Estorno Venda #{})", sale_num),
+                                        actor_user_id,
+                                        now
+                                    ],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        tx.execute(
+            "INSERT INTO sync_applied_events (event_id, source_installation_id, entity_name, operation, applied_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![ev.event_id, ev.source_installation_id, entity_name, operation, now],
+        )
+        .map_err(|e| e.to_string())?;
+
+        applied_count += 1;
+    }
+
+    let next_cursor = if !parsed.next_cursor.trim().is_empty() {
+        parsed.next_cursor
+    } else if let Some(last) = parsed.events.last() {
+        last.received_at.clone()
+    } else {
+        stored.last_pull_cursor
+    };
+
+    if !next_cursor.is_empty() {
+        let _ = tx.execute(
+            "UPDATE sync_settings SET last_pull_cursor = ?1, updated_at = ?2 WHERE id = 1",
+            params![next_cursor, now],
+        );
+    }
+
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(PullSyncResult {
+        fetched_count,
+        applied_count,
+        skipped_count,
+        conflicts_count,
+        next_cursor,
+        has_more: parsed.has_more,
+    })
+}
+
 #[tauri::command]
 pub fn get_sync_settings(db: State<'_, DatabaseManager>) -> Result<SyncSettingsView, String> {
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
@@ -299,6 +725,8 @@ pub fn get_sync_settings(db: State<'_, DatabaseManager>) -> Result<SyncSettingsV
         installation_id: stored.installation_id,
         has_token: !stored.sync_token.trim().is_empty(),
         enabled: stored.enabled,
+        multi_terminal_enabled: stored.multi_terminal_enabled,
+        last_pull_cursor: stored.last_pull_cursor,
         updated_at: stored.updated_at,
     })
 }
@@ -310,6 +738,7 @@ pub fn save_sync_settings(
     installation_id: String,
     sync_token: Option<String>,
     enabled: bool,
+    multi_terminal_enabled: Option<bool>,
 ) -> Result<SyncSettingsView, String> {
     let clean_url = api_url.trim().trim_end_matches('/').to_string();
     if !clean_url.is_empty() && !(clean_url.starts_with("https://") || clean_url.starts_with("http://")) {
@@ -322,22 +751,26 @@ pub fn save_sync_settings(
         Some(t) if !t.trim().is_empty() => t.trim().to_string(),
         _ => existing.sync_token,
     };
+    let final_multi = multi_terminal_enabled.unwrap_or(existing.multi_terminal_enabled);
 
     let now = chrono::Utc::now().to_rfc3339();
     conn.execute(
-        "INSERT INTO sync_settings (id, api_url, installation_id, sync_token, enabled, updated_at)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO sync_settings (id, api_url, installation_id, sync_token, enabled, multi_terminal_enabled, last_pull_cursor, updated_at)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET
            api_url = excluded.api_url,
            installation_id = excluded.installation_id,
            sync_token = excluded.sync_token,
            enabled = excluded.enabled,
+           multi_terminal_enabled = excluded.multi_terminal_enabled,
            updated_at = excluded.updated_at",
         params![
             clean_url,
             installation_id.trim(),
             final_token,
             if enabled { 1 } else { 0 },
+            if final_multi { 1 } else { 0 },
+            existing.last_pull_cursor,
             now
         ],
     )
@@ -349,7 +782,12 @@ pub fn save_sync_settings(
          VALUES (?1, NULL, 'UPDATE_SYNC_SETTINGS', 'sync_settings', '1', ?2, 'local', ?3)",
         params![
             audit_id,
-            serde_json::json!({ "api_url": clean_url, "enabled": enabled }).to_string(),
+            serde_json::json!({
+                "api_url": clean_url,
+                "enabled": enabled,
+                "multi_terminal_enabled": final_multi
+            })
+            .to_string(),
             now
         ],
     );
@@ -359,13 +797,15 @@ pub fn save_sync_settings(
         installation_id: installation_id.trim().to_string(),
         has_token: !final_token.is_empty(),
         enabled,
+        multi_terminal_enabled: final_multi,
+        last_pull_cursor: existing.last_pull_cursor,
         updated_at: Some(now),
     })
 }
 
 #[tauri::command]
 pub fn get_sync_status(db: State<'_, DatabaseManager>) -> Result<SyncStatusOverview, String> {
-    let (pending, completed, failed, last_sync, recent_items, stored) = {
+    let (pending, completed, failed, conflicts, last_sync, recent_items, stored) = {
         let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
         let pending: i64 = conn
@@ -378,6 +818,10 @@ pub fn get_sync_status(db: State<'_, DatabaseManager>) -> Result<SyncStatusOverv
 
         let failed: i64 = conn
             .query_row("SELECT count(*) FROM sync_queue WHERE status = 'failed'", [], |r| r.get(0))
+            .unwrap_or(0);
+
+        let conflicts: i64 = conn
+            .query_row("SELECT count(*) FROM sync_conflicts WHERE resolved = 0", [], |r| r.get(0))
             .unwrap_or(0);
 
         let last_sync: Option<String> = conn
@@ -418,7 +862,7 @@ pub fn get_sync_status(db: State<'_, DatabaseManager>) -> Result<SyncStatusOverv
         let recent_items = rows.filter_map(Result::ok).collect();
         let stored = load_stored_sync_config(&conn);
 
-        (pending, completed, failed, last_sync, recent_items, stored)
+        (pending, completed, failed, conflicts, last_sync, recent_items, stored)
     };
 
     let is_configured = !stored.api_url.trim().is_empty() && !stored.sync_token.trim().is_empty();
@@ -432,9 +876,12 @@ pub fn get_sync_status(db: State<'_, DatabaseManager>) -> Result<SyncStatusOverv
         pending_count: pending,
         completed_count: completed,
         failed_count: failed,
+        unresolved_conflicts_count: conflicts,
         last_sync_at: last_sync,
+        last_pull_cursor: stored.last_pull_cursor,
         is_online,
         is_configured,
+        multi_terminal_enabled: stored.multi_terminal_enabled,
         api_url: stored.api_url,
         recent_items,
     })
@@ -471,6 +918,61 @@ pub fn process_sync_queue(
 ) -> Result<i64, String> {
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     process_sync_queue_in_conn(&conn, remote_url, token)
+}
+
+#[tauri::command]
+pub fn pull_remote_sync_events(
+    db: State<'_, DatabaseManager>,
+    remote_url: Option<String>,
+    token: Option<String>,
+) -> Result<PullSyncResult, String> {
+    let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+    pull_remote_sync_events_in_conn(&mut conn, remote_url, token)
+}
+
+#[tauri::command]
+pub fn list_sync_conflicts(db: State<'_, DatabaseManager>) -> Result<Vec<SyncConflictItem>, String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, event_id, entity_name, entity_id, conflict_reason, remote_payload_json, resolved, created_at
+             FROM sync_conflicts
+             ORDER BY resolved ASC, created_at DESC
+             LIMIT 50",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(SyncConflictItem {
+                id: r.get(0)?,
+                event_id: r.get(1)?,
+                entity_name: r.get(2)?,
+                entity_id: r.get(3)?,
+                conflict_reason: r.get(4)?,
+                remote_payload_json: r.get(5)?,
+                resolved: r.get::<_, i64>(6)? != 0,
+                created_at: r.get(7)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+
+    Ok(rows.filter_map(Result::ok).collect())
+}
+
+#[tauri::command]
+pub fn resolve_sync_conflict(
+    db: State<'_, DatabaseManager>,
+    conflict_id: String,
+) -> Result<bool, String> {
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let rows = conn
+        .execute(
+            "UPDATE sync_conflicts SET resolved = 1 WHERE id = ?1",
+            params![conflict_id],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(rows > 0)
 }
 
 #[tauri::command]

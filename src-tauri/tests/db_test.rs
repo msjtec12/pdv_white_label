@@ -1,6 +1,7 @@
 use konnexy_pdv_core_lib::auth::verify_password;
 use konnexy_pdv_core_lib::commands::products::{
-    create_product_in_conn, delete_product_in_conn, CreateProductPayload,
+    create_product_in_conn, delete_product_in_conn, update_product_in_conn, CreateProductPayload,
+    UpdateProductPayload,
 };
 use konnexy_pdv_core_lib::db::migrations::run_migrations;
 use rusqlite::Connection;
@@ -12,12 +13,12 @@ fn test_migrations_create_tables_and_indices() {
     // Executar migrações
     run_migrations(&mut conn).expect("Falha ao executar migrations");
 
-    // Verificar se a tabela schema_migrations registrou a versão 5
+    // Verificar se a tabela schema_migrations registrou a versão 6
     let version: i64 = conn
         .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
         .expect("Tabela schema_migrations não encontrada");
 
-    assert_eq!(version, 5, "A versão da migration deve ser 5");
+    assert_eq!(version, 6, "A versão da migration deve ser 6");
 
     // Re-executar migrations deve ser idempotente (sem erro)
     run_migrations(&mut conn).expect("Re-execução de migrations deve ser idempotente");
@@ -51,6 +52,8 @@ fn test_migrations_create_tables_and_indices() {
     assert!(tables.contains(&"accounts_payable".to_string()));
     assert!(tables.contains(&"accounts_receivable".to_string()));
     assert!(tables.contains(&"sync_settings".to_string()));
+    assert!(tables.contains(&"sync_applied_events".to_string()));
+    assert!(tables.contains(&"sync_conflicts".to_string()));
 
     // Verificar usuário admin padrão e validar login real com a senha inicial admin123
     let admin_hash: String = conn
@@ -81,6 +84,30 @@ fn test_migrations_create_tables_and_indices() {
     .expect("Cadastro de produto com estoque inicial deve respeitar FK de users");
     assert_eq!(prod.current_stock, 10.0);
     assert_eq!(prod.sku, None);
+
+    // Validar edição de produto preservando saldo atual de estoque
+    let updated = update_product_in_conn(
+        &mut conn,
+        UpdateProductPayload {
+            id: prod.id.clone(),
+            category_id: None,
+            name: "Água Mineral Com Gás 500ml".to_string(),
+            description: Some("Atualizado".to_string()),
+            sku: Some("AGUA-500".to_string()),
+            barcode: None,
+            unit_type: "UN".to_string(),
+            cost_price_cents: 130,
+            sale_price_cents: 400,
+            min_stock: 6.0,
+            allow_fractional: false,
+            active: Some(true),
+        },
+    )
+    .expect("Edição de produto deve concluir");
+    assert_eq!(updated.name, "Água Mineral Com Gás 500ml");
+    assert_eq!(updated.sale_price_cents, 400);
+    assert_eq!(updated.current_stock, 10.0);
+    assert_eq!(updated.sku.as_deref(), Some("AGUA-500"));
 
     // Validar exclusão (soft-delete) preservando histórico de movimentações
     let deleted = delete_product_in_conn(&mut conn, &prod.id).expect("Exclusão de produto deve concluir");

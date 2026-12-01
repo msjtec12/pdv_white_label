@@ -9,39 +9,52 @@ import {
   Wifi,
   WifiOff,
   ArrowUpRight,
+  ArrowDownToLine,
   Layers,
   Settings2,
   RotateCcw,
+  AlertTriangle,
 } from "lucide-react";
 import { Button } from "../../design-system/components/Button";
 import { Badge } from "../../design-system/components/Badge";
 import {
   SyncStatusOverview,
+  SyncConflictItem,
   getSyncSettingsIpc,
   saveSyncSettingsIpc,
   getSyncStatusIpc,
   processSyncQueueIpc,
+  pullRemoteSyncEventsIpc,
+  listSyncConflictsIpc,
+  resolveSyncConflictIpc,
   retryFailedSyncIpc,
   clearCompletedSyncIpc,
 } from "../../services/sync";
 
 export const SyncModule: React.FC = () => {
   const [syncStatus, setSyncStatus] = useState<SyncStatusOverview | null>(null);
+  const [conflicts, setConflicts] = useState<SyncConflictItem[]>([]);
   const [apiUrl, setApiUrl] = useState("");
   const [installationId, setInstallationId] = useState("");
   const [syncToken, setSyncToken] = useState("");
   const [hasToken, setHasToken] = useState(false);
   const [syncEnabled, setSyncEnabled] = useState(false);
+  const [multiTerminalEnabled, setMultiTerminalEnabled] = useState(false);
 
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isPulling, setIsPulling] = useState(false);
   const [isSavingConfig, setIsSavingConfig] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadStatus = async () => {
     try {
-      const data = await getSyncStatusIpc();
+      const [data, conflictList] = await Promise.all([
+        getSyncStatusIpc(),
+        listSyncConflictsIpc().catch(() => [] as SyncConflictItem[]),
+      ]);
       setSyncStatus(data);
+      setConflicts(conflictList);
     } catch (err) {
       console.error("Erro ao obter status de sincronização", err);
     }
@@ -54,6 +67,7 @@ export const SyncModule: React.FC = () => {
       setInstallationId(cfg.installation_id || "");
       setHasToken(cfg.has_token);
       setSyncEnabled(cfg.enabled);
+      setMultiTerminalEnabled(cfg.multi_terminal_enabled);
     } catch (err) {
       console.error("Erro ao carregar configurações de sincronização", err);
     }
@@ -75,15 +89,17 @@ export const SyncModule: React.FC = () => {
         apiUrl.trim(),
         installationId.trim(),
         syncToken.trim() || null,
-        syncEnabled
+        syncEnabled,
+        multiTerminalEnabled
       );
       setHasToken(saved.has_token);
+      setMultiTerminalEnabled(saved.multi_terminal_enabled);
       setSyncToken("");
       setFeedback("Configurações de sincronização salvas no SQLite local.");
       setTimeout(() => setFeedback(null), 4000);
       await loadStatus();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Erro ao salvar configurações de sincronização");
+      setError(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao salvar configurações");
     } finally {
       setIsSavingConfig(false);
     }
@@ -94,14 +110,44 @@ export const SyncModule: React.FC = () => {
     setError(null);
     try {
       const processedCount = await processSyncQueueIpc();
-      setFeedback(`Sincronização concluída com o servidor! ${processedCount} evento(s) confirmados.`);
+      setFeedback(`Sincronização (Push) concluída! ${processedCount} evento(s) confirmados no Neon.`);
       setTimeout(() => setFeedback(null), 4000);
       await loadStatus();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Erro ao processar fila de sincronização");
+      setError(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao processar fila de sincronização");
       await loadStatus();
     } finally {
       setIsProcessing(false);
+    }
+  };
+
+  const handlePullRemote = async () => {
+    setIsPulling(true);
+    setError(null);
+    try {
+      const res = await pullRemoteSyncEventsIpc();
+      setFeedback(
+        `Multi-Caixa (Pull): ${res.applied_count} evento(s) aplicado(s), ${res.skipped_count} já existente(s)` +
+          (res.conflicts_count > 0 ? `, ${res.conflicts_count} conflito(s) registrado(s) para revisão.` : ".")
+      );
+      setTimeout(() => setFeedback(null), 5000);
+      await loadStatus();
+    } catch (err) {
+      setError(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao baixar alterações de outros caixas");
+      await loadStatus();
+    } finally {
+      setIsPulling(false);
+    }
+  };
+
+  const handleResolveConflict = async (conflictId: string) => {
+    try {
+      await resolveSyncConflictIpc(conflictId);
+      setFeedback("Conflito marcado como reconciliado.");
+      setTimeout(() => setFeedback(null), 3000);
+      await loadStatus();
+    } catch (err) {
+      setError(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao resolver conflito");
     }
   };
 
@@ -112,7 +158,7 @@ export const SyncModule: React.FC = () => {
       setTimeout(() => setFeedback(null), 3500);
       await loadStatus();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Erro ao reenviar falhas");
+      setError(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao reenviar falhas");
     }
   };
 
@@ -123,9 +169,11 @@ export const SyncModule: React.FC = () => {
       setTimeout(() => setFeedback(null), 3000);
       await loadStatus();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Erro ao limpar registros");
+      setError(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao limpar registros");
     }
   };
+
+  const unresolvedConflicts = conflicts.filter((c) => !c.resolved);
 
   return (
     <div className="p-8 flex flex-col gap-6 max-w-6xl mx-auto select-none">
@@ -136,7 +184,7 @@ export const SyncModule: React.FC = () => {
             Sincronização Remota & Fila Offline-First
           </h1>
           <p className="text-sm text-slate-500">
-            Operação 100% autônoma no SQLite local com envio autenticado via Bearer Token ao Gateway/Neon.
+            Operação 100% autônoma no SQLite local com envio autenticado e modo multi-caixa opcional.
           </p>
         </div>
 
@@ -155,6 +203,18 @@ export const SyncModule: React.FC = () => {
           >
             <Trash2 className="w-3.5 h-3.5" /> Limpar Concluídos
           </Button>
+
+          {syncStatus?.multi_terminal_enabled && (
+            <Button
+              variant="outline"
+              onClick={handlePullRemote}
+              disabled={isPulling || !syncStatus?.is_configured}
+              className="gap-2 text-xs font-bold"
+            >
+              <ArrowDownToLine className={`w-3.5 h-3.5 ${isPulling ? "animate-bounce" : ""}`} />
+              {isPulling ? "Baixando..." : "Baixar de Outros Caixas"}
+            </Button>
+          )}
 
           <Button
             onClick={handleProcessQueue}
@@ -218,9 +278,9 @@ export const SyncModule: React.FC = () => {
                 : "Não configurada"}
             </div>
             <span className="text-[11px] text-slate-400 mt-1">
-              {syncStatus.is_online
-                ? "Gateway e Neon respondendo normalmente"
-                : "Vendas continuam funcionando 100% offline"}
+              {syncStatus.multi_terminal_enabled
+                ? "Modo Multi-Caixa (Push + Pull) ativo"
+                : "Caixa único (somente envio local → nuvem)"}
             </span>
           </div>
 
@@ -259,18 +319,55 @@ export const SyncModule: React.FC = () => {
           <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs flex flex-col justify-between">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">
-                Último Envio
+                Conflitos Multi-Caixa
               </span>
               <ArrowUpRight className="w-4 h-4 text-slate-400" />
             </div>
-            <div className="text-xs font-bold text-slate-700 dark:text-slate-200 mt-2">
-              {syncStatus.last_sync_at
-                ? new Date(syncStatus.last_sync_at).toLocaleString("pt-BR")
-                : "Sem envio confirmado"}
+            <div
+              className={`text-2xl font-extrabold mt-2 ${
+                unresolvedConflicts.length > 0 ? "text-rose-500" : "text-emerald-600"
+              }`}
+            >
+              {unresolvedConflicts.length} pendente(s)
             </div>
             <span className="text-[11px] text-slate-400 mt-1">
-              Verificação periódica automática
+              {syncStatus.last_sync_at
+                ? `Último envio: ${new Date(syncStatus.last_sync_at).toLocaleTimeString("pt-BR")}`
+                : "Sem envio confirmado"}
             </span>
+          </div>
+        </div>
+      )}
+
+      {/* Alerta explícito de conflitos multi-caixa pendentes */}
+      {unresolvedConflicts.length > 0 && (
+        <div className="border border-rose-300 dark:border-rose-800 rounded-xl bg-rose-50/70 dark:bg-rose-950/30 p-5 flex flex-col gap-3">
+          <div className="flex items-center gap-2 text-rose-700 dark:text-rose-300 font-bold text-sm">
+            <AlertTriangle className="w-4 h-4" />
+            Conflitos de Estoque / Catálogo Multi-Caixa para Reconciliação ({unresolvedConflicts.length})
+          </div>
+          <div className="flex flex-col gap-2">
+            {unresolvedConflicts.map((c) => (
+              <div
+                key={c.id}
+                className="flex flex-col md:flex-row md:items-center justify-between gap-2 p-3 rounded-lg bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-900 text-xs"
+              >
+                <div>
+                  <span className="font-mono font-bold text-slate-700 dark:text-slate-200">
+                    {c.entity_name} ({c.entity_id})
+                  </span>
+                  <p className="text-rose-600 dark:text-rose-400 mt-0.5">{c.conflict_reason}</p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => handleResolveConflict(c.id)}
+                  className="shrink-0"
+                >
+                  Marcar como Reconciliado
+                </Button>
+              </div>
+            ))}
           </div>
         </div>
       )}
@@ -298,7 +395,7 @@ export const SyncModule: React.FC = () => {
               type="url"
               value={apiUrl}
               onChange={(e) => setApiUrl(e.target.value)}
-              placeholder="https://seu-projeto.vercel.app"
+              placeholder="https://pdv-white-label.vercel.app"
               className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
             />
           </div>
@@ -329,7 +426,7 @@ export const SyncModule: React.FC = () => {
             />
           </div>
 
-          <div className="md:col-span-3 flex items-center justify-between pt-2">
+          <div className="md:col-span-3 flex flex-col gap-2 pt-2">
             <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
               <input
                 type="checkbox"
@@ -340,9 +437,21 @@ export const SyncModule: React.FC = () => {
               Habilitar verificação de conectividade e sincronização remota para este terminal
             </label>
 
-            <Button type="submit" size="sm" disabled={isSavingConfig}>
-              {isSavingConfig ? "Salvando..." : "Salvar Configuração"}
-            </Button>
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
+              <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={multiTerminalEnabled}
+                  onChange={(e) => setMultiTerminalEnabled(e.target.checked)}
+                  className="rounded"
+                />
+                Ativar Modo Multi-Caixa (baixar alterações de catálogo e deltas de estoque de outros terminais da empresa)
+              </label>
+
+              <Button type="submit" size="sm" disabled={isSavingConfig}>
+                {isSavingConfig ? "Salvando..." : "Salvar Configuração"}
+              </Button>
+            </div>
           </div>
         </form>
       </div>

@@ -147,4 +147,63 @@ export function registerSync(app, getDb) {
       return next(err);
     }
   });
+
+  // Pull incremental multi-caixas: retorna apenas eventos de OUTROS terminais da MESMA empresa
+  app.get('/api/sync/events', async (req, res, next) => {
+    try {
+      const sql = getDb();
+      const installation = await authenticateInstallation(sql, req);
+      if (!installation) {
+        return res.status(401).json({ ok: false, error: 'Token de instalação inválido ou instalação desativada' });
+      }
+
+      const rawLimit = Number(req.query.limit ?? 100);
+      const limit = Number.isInteger(rawLimit) && rawLimit >= 1 ? Math.min(rawLimit, 200) : 100;
+      const since = typeof req.query.since === 'string' && req.query.since.trim() ? req.query.since.trim() : null;
+
+      if (since && Number.isNaN(Date.parse(since))) {
+        return res.status(400).json({ ok: false, error: 'Parâmetro since deve ser um timestamp ISO-8601 válido' });
+      }
+
+      const rows = since
+        ? await sql`
+            SELECT event_id, installation_id, payload, received_at
+            FROM sync_events
+            WHERE company_id = ${installation.company_id}
+              AND installation_id <> ${installation.id}
+              AND received_at > ${since}::timestamptz
+            ORDER BY received_at ASC, event_id ASC
+            LIMIT ${limit + 1}
+          `
+        : await sql`
+            SELECT event_id, installation_id, payload, received_at
+            FROM sync_events
+            WHERE company_id = ${installation.company_id}
+              AND installation_id <> ${installation.id}
+            ORDER BY received_at ASC, event_id ASC
+            LIMIT ${limit + 1}
+          `;
+
+      const hasMore = rows.length > limit;
+      const slice = hasMore ? rows.slice(0, limit) : rows;
+      const nextCursor = slice.length > 0 ? slice[slice.length - 1].received_at : since || new Date().toISOString();
+
+      await sql`UPDATE installations SET last_seen_at = now() WHERE id = ${installation.id}`;
+
+      return res.status(200).json({
+        ok: true,
+        events: slice.map((r) => ({
+          event_id: r.event_id,
+          source_installation_id: r.installation_id,
+          payload: r.payload,
+          received_at: r.received_at,
+        })),
+        next_cursor: nextCursor,
+        has_more: hasMore,
+        server_time: new Date().toISOString(),
+      });
+    } catch (err) {
+      return next(err);
+    }
+  });
 }

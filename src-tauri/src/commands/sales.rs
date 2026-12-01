@@ -627,7 +627,14 @@ pub fn cancel_sale_in_conn(
         res
     };
 
+    let mut returned_items_sync: Vec<serde_json::Value> = Vec::with_capacity(items_to_return.len());
+
     for (product_id, variant_id, qty) in items_to_return {
+        returned_items_sync.push(serde_json::json!({
+            "product_id": product_id,
+            "variant_id": variant_id,
+            "quantity": qty
+        }));
         let current_stock: f64 = tx
             .query_row(
                 "SELECT current_stock FROM products WHERE id = ?1",
@@ -730,7 +737,8 @@ pub fn cancel_sale_in_conn(
                 "sale_number": sale_number,
                 "status": "canceled",
                 "cancel_reason": payload.cancel_reason.trim(),
-                "canceled_by_user_id": payload.canceled_by_user_id
+                "canceled_by_user_id": payload.canceled_by_user_id,
+                "items": returned_items_sync
             })
             .to_string(),
             now
