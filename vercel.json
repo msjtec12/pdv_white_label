@@ -14,10 +14,14 @@
           "format": "url",
           "env": "PDV_CORE_URL"
         }
-      ]
+      ],
+      "framework": "express",
+      "entrypoint": "index.js"
     },
     "core": {
-      "root": "apps/core"
+      "root": "apps/core",
+      "framework": "express",
+      "entrypoint": "index.js"
     }
   },
   "rewrites": [
