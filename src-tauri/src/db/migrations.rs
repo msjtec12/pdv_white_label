@@ -464,5 +464,37 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    if current_version < 4 {
+        let tx = conn.transaction()?;
+
+        tx.execute_batch(
+            "
+            -- Migration 4: suporte completo a variantes em sale_items e stock_movements + configuração de sincronização
+            ALTER TABLE sale_items ADD COLUMN variant_id TEXT;
+            ALTER TABLE stock_movements ADD COLUMN variant_id TEXT;
+
+            CREATE INDEX IF NOT EXISTS idx_sale_items_variant ON sale_items(variant_id);
+            CREATE INDEX IF NOT EXISTS idx_stock_movements_variant ON stock_movements(variant_id);
+
+            CREATE TABLE IF NOT EXISTS sync_settings (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                api_url TEXT NOT NULL DEFAULT '',
+                installation_id TEXT NOT NULL DEFAULT '',
+                sync_token TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+
+            INSERT OR IGNORE INTO sync_settings (id, api_url, installation_id, sync_token, enabled, updated_at)
+            VALUES (1, '', '', '', 0, datetime('now'));
+
+            INSERT INTO schema_migrations (version, applied_at)
+            VALUES (4, datetime('now'));
+            "
+        )?;
+
+        tx.commit()?;
+    }
+
     Ok(())
 }
