@@ -1,27 +1,40 @@
 import React, { useState, useEffect } from "react";
-import { 
-  Cloud, 
-  RefreshCw, 
-  CheckCircle, 
-  AlertCircle, 
-  Clock, 
-  Trash2, 
-  Wifi, 
+import {
+  Cloud,
+  RefreshCw,
+  CheckCircle,
+  AlertCircle,
+  Clock,
+  Trash2,
+  Wifi,
+  WifiOff,
   ArrowUpRight,
-  Layers
+  Layers,
+  Settings2,
+  RotateCcw,
 } from "lucide-react";
 import { Button } from "../../design-system/components/Button";
 import { Badge } from "../../design-system/components/Badge";
-import { 
-  SyncStatusOverview, 
-  getSyncStatusIpc, 
-  processSyncQueueIpc, 
-  clearCompletedSyncIpc 
+import {
+  SyncStatusOverview,
+  getSyncSettingsIpc,
+  saveSyncSettingsIpc,
+  getSyncStatusIpc,
+  processSyncQueueIpc,
+  retryFailedSyncIpc,
+  clearCompletedSyncIpc,
 } from "../../services/sync";
 
 export const SyncModule: React.FC = () => {
   const [syncStatus, setSyncStatus] = useState<SyncStatusOverview | null>(null);
+  const [apiUrl, setApiUrl] = useState("");
+  const [installationId, setInstallationId] = useState("");
+  const [syncToken, setSyncToken] = useState("");
+  const [hasToken, setHasToken] = useState(false);
+  const [syncEnabled, setSyncEnabled] = useState(false);
+
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isSavingConfig, setIsSavingConfig] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -34,33 +47,81 @@ export const SyncModule: React.FC = () => {
     }
   };
 
+  const loadSettings = async () => {
+    try {
+      const cfg = await getSyncSettingsIpc();
+      setApiUrl(cfg.api_url || "");
+      setInstallationId(cfg.installation_id || "");
+      setHasToken(cfg.has_token);
+      setSyncEnabled(cfg.enabled);
+    } catch (err) {
+      console.error("Erro ao carregar configurações de sincronização", err);
+    }
+  };
+
   useEffect(() => {
+    loadSettings();
     loadStatus();
-    const interval = setInterval(loadStatus, 5000);
+    const interval = setInterval(loadStatus, 10000);
     return () => clearInterval(interval);
   }, []);
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSavingConfig(true);
+    setError(null);
+    try {
+      const saved = await saveSyncSettingsIpc(
+        apiUrl.trim(),
+        installationId.trim(),
+        syncToken.trim() || null,
+        syncEnabled
+      );
+      setHasToken(saved.has_token);
+      setSyncToken("");
+      setFeedback("Configurações de sincronização salvas no SQLite local.");
+      setTimeout(() => setFeedback(null), 4000);
+      await loadStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Erro ao salvar configurações de sincronização");
+    } finally {
+      setIsSavingConfig(false);
+    }
+  };
 
   const handleProcessQueue = async () => {
     setIsProcessing(true);
     setError(null);
     try {
       const processedCount = await processSyncQueueIpc();
-      setFeedback(`Fila sincronizada com sucesso! ${processedCount} registro(s) processados.`);
-      setTimeout(() => setFeedback(null), 3500);
-      loadStatus();
+      setFeedback(`Sincronização concluída com o servidor! ${processedCount} evento(s) confirmados.`);
+      setTimeout(() => setFeedback(null), 4000);
+      await loadStatus();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao processar fila de sincronização");
+      await loadStatus();
     } finally {
       setIsProcessing(false);
+    }
+  };
+
+  const handleRetryFailed = async () => {
+    try {
+      const reset = await retryFailedSyncIpc();
+      setFeedback(`${reset} registro(s) com falha retornaram para a fila pendente.`);
+      setTimeout(() => setFeedback(null), 3500);
+      await loadStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Erro ao reenviar falhas");
     }
   };
 
   const handleClearCompleted = async () => {
     try {
       const cleared = await clearCompletedSyncIpc();
-      setFeedback(`${cleared} registro(s) concluído(s) removidos do log local.`);
+      setFeedback(`${cleared} registro(s) concluído(s) removidos do histórico local.`);
       setTimeout(() => setFeedback(null), 3000);
-      loadStatus();
+      await loadStatus();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao limpar registros");
     }
@@ -75,15 +136,21 @@ export const SyncModule: React.FC = () => {
             Sincronização Remota & Fila Offline-First
           </h1>
           <p className="text-sm text-slate-500">
-            Operação 100% autônoma no SQLite local com fila persistente e envio assíncrono para a nuvem.
+            Operação 100% autônoma no SQLite local com envio autenticado via Bearer Token ao Gateway/Neon.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {syncStatus && syncStatus.failed_count > 0 && (
+            <Button variant="outline" onClick={handleRetryFailed} className="gap-2 text-xs">
+              <RotateCcw className="w-3.5 h-3.5" /> Reenfileirar Falhas ({syncStatus.failed_count})
+            </Button>
+          )}
+
           <Button
             variant="outline"
             onClick={handleClearCompleted}
-            disabled={true}
+            disabled={!syncStatus || syncStatus.completed_count === 0}
             className="gap-2 text-xs"
           >
             <Trash2 className="w-3.5 h-3.5" /> Limpar Concluídos
@@ -91,7 +158,7 @@ export const SyncModule: React.FC = () => {
 
           <Button
             onClick={handleProcessQueue}
-            disabled={isProcessing || !syncStatus?.is_online}
+            disabled={isProcessing || !syncStatus?.is_configured}
             className="gap-2 font-bold shadow-md"
           >
             <RefreshCw className={`w-4 h-4 ${isProcessing ? "animate-spin" : ""}`} />
@@ -128,14 +195,32 @@ export const SyncModule: React.FC = () => {
               <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">
                 Conectividade
               </span>
-              <Wifi className="w-4 h-4 text-emerald-500" />
+              {syncStatus.is_online ? (
+                <Wifi className="w-4 h-4 text-emerald-500" />
+              ) : (
+                <WifiOff className="w-4 h-4 text-amber-500" />
+              )}
             </div>
-            <div className="text-xl font-extrabold text-emerald-600 mt-2 flex items-center gap-2">
-              <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-              Não configurada
+            <div
+              className={`text-xl font-extrabold mt-2 flex items-center gap-2 ${
+                syncStatus.is_online ? "text-emerald-600" : "text-amber-600"
+              }`}
+            >
+              <span
+                className={`w-2.5 h-2.5 rounded-full ${
+                  syncStatus.is_online ? "bg-emerald-500 animate-pulse" : "bg-amber-500"
+                }`}
+              />
+              {syncStatus.is_online
+                ? "Online (API Autenticada)"
+                : syncStatus.is_configured
+                ? "Offline (Modo Local)"
+                : "Não configurada"}
             </div>
             <span className="text-[11px] text-slate-400 mt-1">
-              Integração remota pendente; dados locais preservados
+              {syncStatus.is_online
+                ? "Gateway e Neon respondendo normalmente"
+                : "Vendas continuam funcionando 100% offline"}
             </span>
           </div>
 
@@ -150,14 +235,16 @@ export const SyncModule: React.FC = () => {
               {syncStatus.pending_count} registros
             </div>
             <span className="text-[11px] text-slate-400 mt-1">
-              Aguardando envio assíncrono
+              {syncStatus.failed_count > 0
+                ? `${syncStatus.failed_count} com falha aguardando revisão`
+                : "Aguardando envio assíncrono"}
             </span>
           </div>
 
           <div className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs flex flex-col justify-between">
             <div className="flex items-center justify-between">
               <span className="text-xs font-bold text-slate-400 uppercase tracking-wider">
-                Sincronizados
+                Confirmados na Nuvem
               </span>
               <CheckCircle className="w-4 h-4 text-emerald-500" />
             </div>
@@ -165,7 +252,7 @@ export const SyncModule: React.FC = () => {
               {syncStatus.completed_count} registros
             </div>
             <span className="text-[11px] text-slate-400 mt-1">
-              Registros marcados como concluídos localmente; envio não comprovado
+              Recebidos com idempotência no Neon
             </span>
           </div>
 
@@ -179,14 +266,86 @@ export const SyncModule: React.FC = () => {
             <div className="text-xs font-bold text-slate-700 dark:text-slate-200 mt-2">
               {syncStatus.last_sync_at
                 ? new Date(syncStatus.last_sync_at).toLocaleString("pt-BR")
-                : "Sem envio recente"}
+                : "Sem envio confirmado"}
             </div>
             <span className="text-[11px] text-slate-400 mt-1">
-              Atualização automática a cada 5s
+              Verificação periódica automática
             </span>
           </div>
         </div>
       )}
+
+      {/* Configuração de Conexão com Gateway/Core */}
+      <div className="border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 shadow-xs p-5">
+        <div className="flex items-center justify-between mb-4">
+          <div className="flex items-center gap-2">
+            <Settings2 className="w-4 h-4 text-[var(--primary)]" />
+            <h2 className="text-sm font-bold text-slate-800 dark:text-slate-100">
+              Credenciais da API de Sincronização (Sem acesso direto ao banco)
+            </h2>
+          </div>
+          <Badge variant={hasToken ? "success" : "warning"}>
+            {hasToken ? "Token Configurado" : "Token Pendente"}
+          </Badge>
+        </div>
+
+        <form onSubmit={handleSaveSettings} className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="flex flex-col gap-1">
+            <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              URL Base da API (Gateway Vercel)
+            </label>
+            <input
+              type="url"
+              value={apiUrl}
+              onChange={(e) => setApiUrl(e.target.value)}
+              placeholder="https://seu-projeto.vercel.app"
+              className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+            />
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              Installation ID (Painel Admin)
+            </label>
+            <input
+              type="text"
+              value={installationId}
+              onChange={(e) => setInstallationId(e.target.value)}
+              placeholder="UUID da instalação"
+              className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono"
+            />
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+              Bearer Token {hasToken ? "(deixe em branco para manter)" : "*"}
+            </label>
+            <input
+              type="password"
+              value={syncToken}
+              onChange={(e) => setSyncToken(e.target.value)}
+              placeholder="knx_sync_..."
+              className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono"
+            />
+          </div>
+
+          <div className="md:col-span-3 flex items-center justify-between pt-2">
+            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={syncEnabled}
+                onChange={(e) => setSyncEnabled(e.target.checked)}
+                className="rounded"
+              />
+              Habilitar verificação de conectividade e sincronização remota para este terminal
+            </label>
+
+            <Button type="submit" size="sm" disabled={isSavingConfig}>
+              {isSavingConfig ? "Salvando..." : "Salvar Configuração"}
+            </Button>
+          </div>
+        </form>
+      </div>
 
       {/* Tabela da Fila de Sincronização */}
       <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden bg-white dark:bg-slate-900 shadow-xs">
@@ -221,10 +380,13 @@ export const SyncModule: React.FC = () => {
                 <tr key={item.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30 text-xs">
                   <td className="py-3 px-4 font-mono font-bold text-slate-700 dark:text-slate-200">
                     {item.entity_name}
+                    {item.last_error && (
+                      <div className="text-[10px] font-normal text-rose-500 truncate max-w-xs" title={item.last_error}>
+                        {item.last_error}
+                      </div>
+                    )}
                   </td>
-                  <td className="py-3 px-4 font-mono text-slate-500">
-                    {item.entity_id}
-                  </td>
+                  <td className="py-3 px-4 font-mono text-slate-500">{item.entity_id}</td>
                   <td className="py-3 px-4 text-center">
                     <span
                       className={`inline-block px-2 py-0.5 rounded font-mono text-[10px] font-bold ${
@@ -238,9 +400,7 @@ export const SyncModule: React.FC = () => {
                       {item.operation}
                     </span>
                   </td>
-                  <td className="py-3 px-4 text-center font-mono">
-                    {item.attempts}
-                  </td>
+                  <td className="py-3 px-4 text-center font-mono">{item.attempts}</td>
                   <td className="py-3 px-4 text-center">
                     <Badge
                       variant={

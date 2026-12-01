@@ -102,10 +102,13 @@ pub fn run() {
             commands::backup::list_backups,
             commands::backup::verify_backup_integrity,
             commands::backup::validate_and_restore_backup,
-            // Comandos de Sincronização Offline-First (Fase 5)
+            // Comandos de Sincronização Offline-First (Fase 5 / Homologação)
+            commands::sync::get_sync_settings,
+            commands::sync::save_sync_settings,
             commands::sync::get_sync_status,
             commands::sync::enqueue_sync_item,
             commands::sync::process_sync_queue,
+            commands::sync::retry_failed_sync,
             commands::sync::clear_completed_sync,
             // Comandos de Auditoria Avançada (Fase 6)
             commands::audit::list_audit_logs,
