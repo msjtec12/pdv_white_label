@@ -142,17 +142,23 @@ export const LicenseModule: React.FC = () => {
               variant={
                 licenseInfo.status === "active"
                   ? "success"
-                  : licenseInfo.status === "trial"
-                  ? "neutral"
+                  : licenseInfo.status === "no_license"
+                  ? "warning"
                   : "danger"
               }
               className="text-xs px-3 py-1 font-bold"
             >
               {licenseInfo.status === "active"
-                ? "Licença Ativa (Válida)"
-                : licenseInfo.status === "trial"
-                ? "Modo Trial / Avaliação"
-                : "Licença Expirada / Inválida"}
+                ? "Licença Ed25519 Ativa"
+                : licenseInfo.status === "no_license"
+                ? "Sem Licença Instalada"
+                : licenseInfo.status === "expired"
+                ? "Licença Expirada (Consulta Preservada)"
+                : licenseInfo.status === "invalid_machine"
+                ? "Terminal Não Autorizado"
+                : licenseInfo.status === "public_key_missing"
+                ? "Build sem Chave Pública Ed25519"
+                : "Assinatura Inválida / Adulterada"}
             </Badge>
           </div>
 
