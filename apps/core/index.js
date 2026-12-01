@@ -1,6 +1,10 @@
 import express from 'express';
 import health from './api/health.js';
+import { registerAdmin } from './admin.js';
 const app = express();
+app.use(express.json({limit:'16kb'}));
 app.disable('x-powered-by');
 app.all('/api/health', health);
+registerAdmin(app);
+app.use((err,req,res,next)=>{if(res.headersSent)return next(err);res.status(err.code==='23505'?409:err.code==='23503'?400:err.status===400?400:500).json({error:'Não foi possível concluir a operação'});});
 export default app;
