@@ -1,5 +1,8 @@
 {
   "name": "konnexy-pdv-gateway",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "dependencies": {
+    "express": "^5.1.0"
+  }
 }
