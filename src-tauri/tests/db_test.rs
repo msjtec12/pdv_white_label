@@ -8,12 +8,15 @@ fn test_migrations_create_tables_and_indices() {
     // Executar migrações v1
     run_migrations(&mut conn).expect("Falha ao executar migrations");
 
-    // Verificar se a tabela schema_migrations registrou a versão 3
+    // Verificar se a tabela schema_migrations registrou a versão 4
     let version: i64 = conn
         .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
         .expect("Tabela schema_migrations não encontrada");
 
-    assert_eq!(version, 3, "A versão da migration deve ser 3");
+    assert_eq!(version, 4, "A versão da migration deve ser 4");
+
+    // Re-executar migrations deve ser idempotente (sem erro)
+    run_migrations(&mut conn).expect("Re-execução de migrations deve ser idempotente");
 
     // Verificar existência de tabelas cruciais do PDV
     let tables: Vec<String> = {
@@ -43,6 +46,7 @@ fn test_migrations_create_tables_and_indices() {
     assert!(tables.contains(&"purchase_items".to_string()));
     assert!(tables.contains(&"accounts_payable".to_string()));
     assert!(tables.contains(&"accounts_receivable".to_string()));
+    assert!(tables.contains(&"sync_settings".to_string()));
 
     // Verificar usuário admin padrão
     let admin_count: i64 = conn
