@@ -45,6 +45,7 @@ export const ProductsModule: React.FC = () => {
   const [allowFractional, setAllowFractional] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Modal Nova Variante
   const [variantModalProduct, setVariantModalProduct] = useState<ProductDetail | null>(null);
@@ -81,6 +82,7 @@ export const ProductsModule: React.FC = () => {
 
     setIsSaving(true);
     setFeedback(null);
+    setErrorMsg(null);
 
     try {
       await createProductIpc({
@@ -108,7 +110,7 @@ export const ProductsModule: React.FC = () => {
       await loadAll();
       setTimeout(() => setFeedback(null), 3500);
     } catch (err: unknown) {
-      setFeedback(err instanceof Error ? err.message : "Erro ao cadastrar produto");
+      setErrorMsg(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao cadastrar produto");
     } finally {
       setIsSaving(false);
     }
@@ -119,6 +121,7 @@ export const ProductsModule: React.FC = () => {
     if (!variantModalProduct || !variantName) return;
 
     setIsSaving(true);
+    setErrorMsg(null);
     try {
       await createVariantIpc({
         product_id: variantModalProduct.id,
@@ -140,7 +143,7 @@ export const ProductsModule: React.FC = () => {
       await loadAll();
       setTimeout(() => setFeedback(null), 3500);
     } catch (err: unknown) {
-      setFeedback(err instanceof Error ? err.message : "Erro ao cadastrar variante");
+      setErrorMsg(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao cadastrar variante");
     } finally {
       setIsSaving(false);
     }
@@ -171,9 +174,16 @@ export const ProductsModule: React.FC = () => {
       </div>
 
       {feedback && (
-        <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs rounded-lg flex items-center gap-2">
+        <div className="p-3 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs rounded-lg flex items-center gap-2">
           <Check className="w-4 h-4 text-emerald-600 shrink-0" />
           <span>{feedback}</span>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="p-3 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs rounded-lg flex items-center justify-between gap-2">
+          <span>{errorMsg}</span>
+          <button onClick={() => setErrorMsg(null)} className="font-bold cursor-pointer">✕</button>
         </div>
       )}
 

@@ -17,7 +17,7 @@ export const Navbar: React.FC = () => {
         <div>
           <h1 className="font-bold text-sm tracking-tight text-slate-800 dark:text-slate-100 flex items-center gap-2">
             {config?.appName || "Konnexy PDV Core"}
-            <span className="text-[10px] font-normal text-slate-400">v0.2.0 (Fase 2)</span>
+            <span className="text-[10px] font-normal text-slate-400">v0.1.0</span>
           </h1>
           <p className="text-[11px] text-slate-500 truncate max-w-xs">
             {config?.companyName || "Konnexy Tecnologia Comercial"}

@@ -1,4 +1,5 @@
 use konnexy_pdv_core_lib::auth::verify_password;
+use konnexy_pdv_core_lib::commands::products::{create_product_in_conn, CreateProductPayload};
 use konnexy_pdv_core_lib::db::migrations::run_migrations;
 use rusqlite::Connection;
 
@@ -57,4 +58,25 @@ fn test_migrations_create_tables_and_indices() {
         verify_password("admin123", &admin_hash),
         "Hash semeado do usuário admin deve autenticar com admin123"
     );
+
+    // Validar cadastro de produto com estoque inicial > 0 e foreign_keys ON
+    let prod = create_product_in_conn(
+        &mut conn,
+        CreateProductPayload {
+            category_id: None,
+            name: "Água Mineral 500ml".to_string(),
+            description: None,
+            sku: Some("".to_string()),
+            barcode: Some("".to_string()),
+            unit_type: "UN".to_string(),
+            cost_price_cents: 120,
+            sale_price_cents: 350,
+            min_stock: 5.0,
+            initial_stock: 10.0,
+            allow_fractional: false,
+        },
+    )
+    .expect("Cadastro de produto com estoque inicial deve respeitar FK de users");
+    assert_eq!(prod.current_stock, 10.0);
+    assert_eq!(prod.sku, None);
 }

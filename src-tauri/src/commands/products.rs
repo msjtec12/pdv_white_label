@@ -1,4 +1,4 @@
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
@@ -228,12 +228,37 @@ pub fn list_products(db: State<'_, DatabaseManager>) -> Result<Vec<ProductDetail
     Ok(products)
 }
 
-#[tauri::command]
-pub fn create_product(
-    db: State<'_, DatabaseManager>,
+fn normalize_opt(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn create_product_in_conn(
+    conn: &mut Connection,
     payload: CreateProductPayload,
 ) -> Result<ProductDetail, String> {
-    let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+    let name = payload.name.trim().to_string();
+    if name.is_empty() {
+        return Err("O nome do produto é obrigatório.".to_string());
+    }
+    if payload.sale_price_cents < 0 || payload.cost_price_cents < 0 {
+        return Err("Preços de custo e venda não podem ser negativos.".to_string());
+    }
+    if !payload.initial_stock.is_finite() || payload.initial_stock < 0.0 {
+        return Err("Estoque inicial inválido.".to_string());
+    }
+
+    let category_id = normalize_opt(payload.category_id);
+    let description = normalize_opt(payload.description);
+    let sku = normalize_opt(payload.sku);
+    let barcode = normalize_opt(payload.barcode);
+    let unit_type = if payload.unit_type.trim().is_empty() {
+        "UN".to_string()
+    } else {
+        payload.unit_type.trim().to_uppercase()
+    };
+
     let product_id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
 
@@ -247,12 +272,12 @@ pub fn create_product(
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14)",
         params![
             product_id,
-            payload.category_id,
-            payload.name,
-            payload.description,
-            payload.sku,
-            payload.barcode,
-            payload.unit_type,
+            category_id,
+            name,
+            description,
+            sku,
+            barcode,
+            unit_type,
             payload.cost_price_cents,
             payload.sale_price_cents,
             payload.min_stock,
@@ -261,29 +286,70 @@ pub fn create_product(
             now,
             now
         ],
-    ).map_err(|e| format!("Erro ao criar produto: {}", e))?;
+    )
+    .map_err(|e| format!("Erro ao criar produto: {}", e))?;
 
-    // Se houver estoque inicial > 0, registrar movimentação auditável de entrada
+    // Se houver estoque inicial > 0, registrar movimentação auditável vinculada a um usuário real (FK users.id)
     if payload.initial_stock > 0.0 {
+        let actor_user_id: String = tx
+            .query_row(
+                "SELECT id FROM users WHERE deleted_at IS NULL ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|_| "Nenhum usuário ativo encontrado para registrar o estoque inicial.".to_string())?;
+
         let mov_id = Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO stock_movements (id, product_id, type, quantity, previous_stock, new_stock, reason, user_id, created_at)
-             VALUES (?1, ?2, 'adjustment_positive', ?3, 0.0, ?4, 'Estoque inicial no cadastro', 'admin', ?5)",
-            params![mov_id, product_id, payload.initial_stock, payload.initial_stock, now],
-        ).map_err(|e| e.to_string())?;
+             VALUES (?1, ?2, 'adjustment_positive', ?3, 0.0, ?4, 'Estoque inicial no cadastro', ?5, ?6)",
+            params![
+                mov_id,
+                product_id,
+                payload.initial_stock,
+                payload.initial_stock,
+                actor_user_id,
+                now
+            ],
+        )
+        .map_err(|e| format!("Erro ao registrar estoque inicial: {}", e))?;
     }
+
+    // Enfileirar criação do produto na sync_queue
+    let sync_id = Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO sync_queue (id, entity_name, entity_id, operation, payload_json, attempts, status, created_at)
+         VALUES (?1, 'products', ?2, 'INSERT', ?3, 0, 'pending', ?4)",
+        params![
+            sync_id,
+            product_id,
+            serde_json::json!({
+                "id": product_id,
+                "name": name,
+                "sku": sku,
+                "barcode": barcode,
+                "unit_type": unit_type,
+                "cost_price_cents": payload.cost_price_cents,
+                "sale_price_cents": payload.sale_price_cents,
+                "current_stock": payload.initial_stock
+            })
+            .to_string(),
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
 
     tx.commit().map_err(|e| e.to_string())?;
 
     Ok(ProductDetail {
         id: product_id,
-        category_id: payload.category_id,
+        category_id,
         category_name: None,
-        name: payload.name,
-        description: payload.description,
-        sku: payload.sku,
-        barcode: payload.barcode,
-        unit_type: payload.unit_type,
+        name,
+        description,
+        sku,
+        barcode,
+        unit_type,
         cost_price_cents: payload.cost_price_cents,
         sale_price_cents: payload.sale_price_cents,
         min_stock: payload.min_stock,
@@ -295,6 +361,15 @@ pub fn create_product(
 }
 
 #[tauri::command]
+pub fn create_product(
+    db: State<'_, DatabaseManager>,
+    payload: CreateProductPayload,
+) -> Result<ProductDetail, String> {
+    let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+    create_product_in_conn(&mut conn, payload)
+}
+
+#[tauri::command]
 pub fn create_variant(
     db: State<'_, DatabaseManager>,
     payload: CreateVariantPayload,
@@ -302,6 +377,8 @@ pub fn create_variant(
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     let variant_id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
+    let sku = normalize_opt(payload.sku);
+    let barcode = normalize_opt(payload.barcode);
 
     conn.execute(
         "INSERT INTO product_variants (
@@ -311,9 +388,9 @@ pub fn create_variant(
         params![
             variant_id,
             payload.product_id,
-            payload.name,
-            payload.sku,
-            payload.barcode,
+            payload.name.trim(),
+            sku,
+            barcode,
             payload.cost_price_cents,
             payload.sale_price_cents,
             payload.initial_stock,
@@ -326,9 +403,9 @@ pub fn create_variant(
     Ok(VariantDetail {
         id: variant_id,
         product_id: payload.product_id,
-        name: payload.name,
-        sku: payload.sku,
-        barcode: payload.barcode,
+        name: payload.name.trim().to_string(),
+        sku,
+        barcode,
         cost_price_cents: payload.cost_price_cents,
         sale_price_cents: payload.sale_price_cents,
         current_stock: payload.initial_stock,

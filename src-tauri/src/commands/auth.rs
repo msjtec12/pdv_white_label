@@ -244,7 +244,7 @@ pub fn create_user(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             audit_id,
-            "admin",
+            "usr-admin-01",
             "CREATE_USER",
             "users",
             user_id,
