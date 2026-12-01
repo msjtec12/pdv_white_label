@@ -42,8 +42,10 @@ pub fn run() {
             commands::products::create_category,
             commands::products::list_products,
             commands::products::create_product,
+            commands::products::update_product,
             commands::products::delete_product,
             commands::products::create_variant,
+            commands::products::update_variant,
             commands::products::delete_variant,
             commands::products::record_stock_movement,
             commands::products::list_stock_movements,
@@ -104,12 +106,15 @@ pub fn run() {
             commands::backup::list_backups,
             commands::backup::verify_backup_integrity,
             commands::backup::validate_and_restore_backup,
-            // Comandos de Sincronização Offline-First (Fase 5 / Homologação)
+            // Comandos de Sincronização Offline-First e Multi-Caixa (Fase 5 / Homologação)
             commands::sync::get_sync_settings,
             commands::sync::save_sync_settings,
             commands::sync::get_sync_status,
             commands::sync::enqueue_sync_item,
             commands::sync::process_sync_queue,
+            commands::sync::pull_remote_sync_events,
+            commands::sync::list_sync_conflicts,
+            commands::sync::resolve_sync_conflict,
             commands::sync::retry_failed_sync,
             commands::sync::clear_completed_sync,
             // Comandos de Auditoria Avançada (Fase 6)

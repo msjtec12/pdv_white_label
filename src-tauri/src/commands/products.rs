@@ -72,6 +72,34 @@ pub struct CreateVariantPayload {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct UpdateProductPayload {
+    pub id: String,
+    pub category_id: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+    pub sku: Option<String>,
+    pub barcode: Option<String>,
+    pub unit_type: String,
+    pub cost_price_cents: i64,
+    pub sale_price_cents: i64,
+    pub min_stock: f64,
+    pub allow_fractional: bool,
+    pub active: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateVariantPayload {
+    pub id: String,
+    pub name: String,
+    pub sku: Option<String>,
+    pub barcode: Option<String>,
+    pub cost_price_cents: Option<i64>,
+    pub sale_price_cents: Option<i64>,
+    pub min_stock: f64,
+    pub active: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct StockMovementPayload {
     pub product_id: String,
     pub variant_id: Option<String>,
@@ -742,4 +770,324 @@ pub fn delete_variant(
 ) -> Result<bool, String> {
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     delete_variant_in_conn(&mut conn, &variant_id)
+}
+
+pub fn update_product_in_conn(
+    conn: &mut Connection,
+    payload: UpdateProductPayload,
+) -> Result<ProductDetail, String> {
+    let name = payload.name.trim().to_string();
+    if name.is_empty() {
+        return Err("O nome do produto é obrigatório.".to_string());
+    }
+    if payload.sale_price_cents < 0 || payload.cost_price_cents < 0 {
+        return Err("Preços de custo e venda não podem ser negativos.".to_string());
+    }
+    if !payload.min_stock.is_finite() || payload.min_stock < 0.0 {
+        return Err("Estoque mínimo inválido.".to_string());
+    }
+
+    let category_id = normalize_opt(payload.category_id);
+    let description = normalize_opt(payload.description);
+    let sku = normalize_opt(payload.sku);
+    let barcode = normalize_opt(payload.barcode);
+    let unit_type = if payload.unit_type.trim().is_empty() {
+        "UN".to_string()
+    } else {
+        payload.unit_type.trim().to_uppercase()
+    };
+    let active = payload.active.unwrap_or(true);
+    let now = chrono::Utc::now().to_rfc3339();
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    let current_stock: f64 = tx
+        .query_row(
+            "SELECT current_stock FROM products WHERE id = ?1 AND deleted_at IS NULL",
+            params![payload.id],
+            |r| r.get(0),
+        )
+        .map_err(|_| "Produto não encontrado.".to_string())?;
+
+    tx.execute(
+        "UPDATE products
+         SET category_id = ?1,
+             name = ?2,
+             description = ?3,
+             sku = ?4,
+             barcode = ?5,
+             unit_type = ?6,
+             cost_price_cents = ?7,
+             sale_price_cents = ?8,
+             min_stock = ?9,
+             allow_fractional = ?10,
+             active = ?11,
+             updated_at = ?12
+         WHERE id = ?13",
+        params![
+            category_id,
+            name,
+            description,
+            sku,
+            barcode,
+            unit_type,
+            payload.cost_price_cents,
+            payload.sale_price_cents,
+            payload.min_stock,
+            payload.allow_fractional as i64,
+            active as i64,
+            now,
+            payload.id
+        ],
+    )
+    .map_err(|e| format!("Erro ao atualizar produto: {}", e))?;
+
+    let category_name: Option<String> = match &category_id {
+        Some(cid) => tx
+            .query_row("SELECT name FROM categories WHERE id = ?1", params![cid], |r| r.get(0))
+            .ok(),
+        None => None,
+    };
+
+    let actor_user_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM users WHERE deleted_at IS NULL ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+
+    let audit_id = Uuid::new_v4().to_string();
+    let _ = tx.execute(
+        "INSERT INTO audit_logs (id, user_id, action, entity_name, entity_id, details_json, ip_or_terminal, created_at)
+         VALUES (?1, ?2, 'UPDATE_PRODUCT', 'products', ?3, ?4, 'local', ?5)",
+        params![
+            audit_id,
+            actor_user_id,
+            payload.id,
+            serde_json::json!({
+                "name": name,
+                "sku": sku,
+                "barcode": barcode,
+                "cost_price_cents": payload.cost_price_cents,
+                "sale_price_cents": payload.sale_price_cents
+            })
+            .to_string(),
+            now
+        ],
+    );
+
+    let sync_id = Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO sync_queue (id, entity_name, entity_id, operation, payload_json, attempts, status, created_at)
+         VALUES (?1, 'products', ?2, 'UPDATE', ?3, 0, 'pending', ?4)",
+        params![
+            sync_id,
+            payload.id,
+            serde_json::json!({
+                "id": payload.id,
+                "category_id": category_id,
+                "name": name,
+                "description": description,
+                "sku": sku,
+                "barcode": barcode,
+                "unit_type": unit_type,
+                "cost_price_cents": payload.cost_price_cents,
+                "sale_price_cents": payload.sale_price_cents,
+                "min_stock": payload.min_stock,
+                "allow_fractional": payload.allow_fractional,
+                "active": active
+            })
+            .to_string(),
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let variants: Vec<VariantDetail> = {
+        let mut var_stmt = tx
+            .prepare(
+                "SELECT id, product_id, name, sku, barcode, cost_price_cents, sale_price_cents, current_stock, min_stock, active
+                 FROM product_variants
+                 WHERE product_id = ?1 AND deleted_at IS NULL
+                 ORDER BY name ASC",
+            )
+            .map_err(|e| e.to_string())?;
+
+        let list = var_stmt
+            .query_map(params![payload.id], |r| {
+                Ok(VariantDetail {
+                    id: r.get(0)?,
+                    product_id: r.get(1)?,
+                    name: r.get(2)?,
+                    sku: r.get(3)?,
+                    barcode: r.get(4)?,
+                    cost_price_cents: r.get(5)?,
+                    sale_price_cents: r.get(6)?,
+                    current_stock: r.get(7)?,
+                    min_stock: r.get(8)?,
+                    active: r.get::<_, i64>(9)? == 1,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        list
+    };
+
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(ProductDetail {
+        id: payload.id,
+        category_id,
+        category_name,
+        name,
+        description,
+        sku,
+        barcode,
+        unit_type,
+        cost_price_cents: payload.cost_price_cents,
+        sale_price_cents: payload.sale_price_cents,
+        min_stock: payload.min_stock,
+        current_stock,
+        allow_fractional: payload.allow_fractional,
+        active,
+        variants,
+    })
+}
+
+#[tauri::command]
+pub fn update_product(
+    db: State<'_, DatabaseManager>,
+    payload: UpdateProductPayload,
+) -> Result<ProductDetail, String> {
+    let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+    update_product_in_conn(&mut conn, payload)
+}
+
+pub fn update_variant_in_conn(
+    conn: &mut Connection,
+    payload: UpdateVariantPayload,
+) -> Result<VariantDetail, String> {
+    let name = payload.name.trim().to_string();
+    if name.is_empty() {
+        return Err("O nome da variante é obrigatório.".to_string());
+    }
+    if payload.sale_price_cents.unwrap_or(0) < 0 || payload.cost_price_cents.unwrap_or(0) < 0 {
+        return Err("Preços da variante não podem ser negativos.".to_string());
+    }
+
+    let sku = normalize_opt(payload.sku);
+    let barcode = normalize_opt(payload.barcode);
+    let active = payload.active.unwrap_or(true);
+    let now = chrono::Utc::now().to_rfc3339();
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    let (product_id, current_stock): (String, f64) = tx
+        .query_row(
+            "SELECT product_id, current_stock FROM product_variants WHERE id = ?1 AND deleted_at IS NULL",
+            params![payload.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| "Variante não encontrada.".to_string())?;
+
+    tx.execute(
+        "UPDATE product_variants
+         SET name = ?1,
+             sku = ?2,
+             barcode = ?3,
+             cost_price_cents = ?4,
+             sale_price_cents = ?5,
+             min_stock = ?6,
+             active = ?7,
+             updated_at = ?8
+         WHERE id = ?9",
+        params![
+            name,
+            sku,
+            barcode,
+            payload.cost_price_cents,
+            payload.sale_price_cents,
+            payload.min_stock,
+            active as i64,
+            now,
+            payload.id
+        ],
+    )
+    .map_err(|e| format!("Erro ao atualizar variante: {}", e))?;
+
+    let actor_user_id: Option<String> = tx
+        .query_row(
+            "SELECT id FROM users WHERE deleted_at IS NULL ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+
+    let audit_id = Uuid::new_v4().to_string();
+    let _ = tx.execute(
+        "INSERT INTO audit_logs (id, user_id, action, entity_name, entity_id, details_json, ip_or_terminal, created_at)
+         VALUES (?1, ?2, 'UPDATE_VARIANT', 'product_variants', ?3, ?4, 'local', ?5)",
+        params![
+            audit_id,
+            actor_user_id,
+            payload.id,
+            serde_json::json!({
+                "product_id": product_id,
+                "name": name,
+                "sale_price_cents": payload.sale_price_cents
+            })
+            .to_string(),
+            now
+        ],
+    );
+
+    let sync_id = Uuid::new_v4().to_string();
+    tx.execute(
+        "INSERT INTO sync_queue (id, entity_name, entity_id, operation, payload_json, attempts, status, created_at)
+         VALUES (?1, 'product_variants', ?2, 'UPDATE', ?3, 0, 'pending', ?4)",
+        params![
+            sync_id,
+            payload.id,
+            serde_json::json!({
+                "id": payload.id,
+                "product_id": product_id,
+                "name": name,
+                "sku": sku,
+                "barcode": barcode,
+                "cost_price_cents": payload.cost_price_cents,
+                "sale_price_cents": payload.sale_price_cents,
+                "min_stock": payload.min_stock,
+                "active": active
+            })
+            .to_string(),
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(VariantDetail {
+        id: payload.id,
+        product_id,
+        name,
+        sku,
+        barcode,
+        cost_price_cents: payload.cost_price_cents,
+        sale_price_cents: payload.sale_price_cents,
+        current_stock,
+        min_stock: payload.min_stock,
+        active,
+    })
+}
+
+#[tauri::command]
+pub fn update_variant(
+    db: State<'_, DatabaseManager>,
+    payload: UpdateVariantPayload,
+) -> Result<VariantDetail, String> {
+    let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+    update_variant_in_conn(&mut conn, payload)
 }

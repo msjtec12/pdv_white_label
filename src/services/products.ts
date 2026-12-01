@@ -64,6 +64,32 @@ export interface CreateVariantPayload {
   min_stock: number;
 }
 
+export interface UpdateProductPayload {
+  id: string;
+  category_id?: string;
+  name: string;
+  description?: string;
+  sku?: string;
+  barcode?: string;
+  unit_type: string;
+  cost_price_cents: number;
+  sale_price_cents: number;
+  min_stock: number;
+  allow_fractional: boolean;
+  active?: boolean;
+}
+
+export interface UpdateVariantPayload {
+  id: string;
+  name: string;
+  sku?: string;
+  barcode?: string;
+  cost_price_cents?: number;
+  sale_price_cents?: number;
+  min_stock: number;
+  active?: boolean;
+}
+
 export interface StockMovementPayload {
   product_id: string;
   variant_id?: string;
@@ -367,4 +393,42 @@ export async function deleteVariantIpc(variantId: string): Promise<boolean> {
     variants: p.variants.filter((v) => v.id !== variantId),
   }));
   return true;
+}
+
+export async function updateProductIpc(payload: UpdateProductPayload): Promise<ProductDetail> {
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<ProductDetail>("update_product", { payload });
+  }
+
+  const idx = mockProducts.findIndex((p) => p.id === payload.id);
+  if (idx === -1) throw new Error("Produto não encontrado");
+  const updated: ProductDetail = {
+    ...mockProducts[idx],
+    ...payload,
+    active: payload.active ?? mockProducts[idx].active,
+  };
+  mockProducts[idx] = updated;
+  return updated;
+}
+
+export async function updateVariantIpc(payload: UpdateVariantPayload): Promise<VariantDetail> {
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<VariantDetail>("update_variant", { payload });
+  }
+
+  for (const prod of mockProducts) {
+    const idx = prod.variants.findIndex((v) => v.id === payload.id);
+    if (idx !== -1) {
+      const updated: VariantDetail = {
+        ...prod.variants[idx],
+        ...payload,
+        active: payload.active ?? prod.variants[idx].active,
+      };
+      prod.variants[idx] = updated;
+      return updated;
+    }
+  }
+  throw new Error("Variante não encontrada");
 }

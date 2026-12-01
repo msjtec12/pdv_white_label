@@ -10,6 +10,7 @@ import {
   Package,
   Check,
   Trash2,
+  Pencil,
   AlertTriangle
 } from "lucide-react";
 import { Card } from "../../design-system/components/Card";
@@ -19,14 +20,23 @@ import { Badge } from "../../design-system/components/Badge";
 import { formatCurrency, parseCurrencyToCents } from "../../core/money";
 import { 
   ProductDetail, 
+  VariantDetail,
   CategoryItem, 
   listProductsIpc, 
   createProductIpc, 
+  updateProductIpc,
   deleteProductIpc,
   createVariantIpc, 
+  updateVariantIpc,
   deleteVariantIpc,
   listCategoriesIpc 
 } from "../../services/products";
+
+function centsToInputValue(cents?: number | null): string {
+  if (cents === undefined || cents === null) return "";
+  const abs = Math.abs(cents);
+  return `${Math.floor(abs / 100)},${String(abs % 100).padStart(2, "0")}`;
+}
 
 export const ProductsModule: React.FC = () => {
   const [products, setProducts] = useState<ProductDetail[]>([]);
@@ -34,8 +44,9 @@ export const ProductsModule: React.FC = () => {
   const [search, setSearch] = useState("");
   const [expandedProducts, setExpandedProducts] = useState<Record<string, boolean>>({});
 
-  // Modal Novo Produto
+  // Modal Novo / Editar Produto
   const [showAddModal, setShowAddModal] = useState(false);
+  const [editingProduct, setEditingProduct] = useState<ProductDetail | null>(null);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [categoryId, setCategoryId] = useState("");
@@ -51,13 +62,16 @@ export const ProductsModule: React.FC = () => {
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Modal Nova Variante
+  // Modal Nova / Editar Variante
   const [variantModalProduct, setVariantModalProduct] = useState<ProductDetail | null>(null);
+  const [editingVariant, setEditingVariant] = useState<VariantDetail | null>(null);
   const [variantName, setVariantName] = useState("");
   const [variantSku, setVariantSku] = useState("");
   const [variantBarcode, setVariantBarcode] = useState("");
+  const [variantCostInput, setVariantCostInput] = useState("");
   const [variantSaleInput, setVariantSaleInput] = useState("");
   const [variantStock, setVariantStock] = useState("5");
+  const [variantMinStock, setVariantMinStock] = useState("2");
 
   // Modal de Confirmação de Exclusão
   const [deleteTarget, setDeleteTarget] = useState<{
@@ -87,7 +101,67 @@ export const ProductsModule: React.FC = () => {
     setExpandedProducts((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const handleCreateProduct = async (e: React.FormEvent) => {
+  const openCreateProductModal = () => {
+    setEditingProduct(null);
+    setName("");
+    setDescription("");
+    setCategoryId("");
+    setSku("");
+    setBarcode("");
+    setUnitType("UN");
+    setCostInput("");
+    setSaleInput("");
+    setMinStock("5");
+    setInitialStock("10");
+    setAllowFractional(false);
+    setErrorMsg(null);
+    setShowAddModal(true);
+  };
+
+  const openEditProductModal = (p: ProductDetail) => {
+    setEditingProduct(p);
+    setName(p.name);
+    setDescription(p.description || "");
+    setCategoryId(p.category_id || "");
+    setSku(p.sku || "");
+    setBarcode(p.barcode || "");
+    setUnitType(p.unit_type || "UN");
+    setCostInput(centsToInputValue(p.cost_price_cents));
+    setSaleInput(centsToInputValue(p.sale_price_cents));
+    setMinStock(String(p.min_stock ?? 0));
+    setInitialStock(String(p.current_stock ?? 0));
+    setAllowFractional(p.allow_fractional);
+    setErrorMsg(null);
+    setShowAddModal(true);
+  };
+
+  const openCreateVariantModal = (p: ProductDetail) => {
+    setEditingVariant(null);
+    setVariantModalProduct(p);
+    setVariantName("");
+    setVariantSku("");
+    setVariantBarcode("");
+    setVariantCostInput("");
+    setVariantSaleInput("");
+    setVariantStock("5");
+    setVariantMinStock("2");
+    setErrorMsg(null);
+  };
+
+  const openEditVariantModal = (p: ProductDetail, v: VariantDetail) => {
+    setEditingVariant(v);
+    setVariantModalProduct(p);
+    setVariantName(v.name);
+    setVariantSku(v.sku || "");
+    setVariantBarcode(v.barcode || "");
+    setVariantCostInput(centsToInputValue(v.cost_price_cents));
+    setVariantSaleInput(centsToInputValue(v.sale_price_cents));
+    setVariantStock(String(v.current_stock ?? 0));
+    setVariantMinStock(String(v.min_stock ?? 0));
+    setErrorMsg(null);
+  };
+
+  const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name || !saleInput) return;
 
@@ -96,65 +170,89 @@ export const ProductsModule: React.FC = () => {
     setErrorMsg(null);
 
     try {
-      await createProductIpc({
-        name,
-        description: description || undefined,
-        category_id: categoryId || undefined,
-        sku: sku || undefined,
-        barcode: barcode || undefined,
-        unit_type: unitType,
-        cost_price_cents: parseCurrencyToCents(costInput),
-        sale_price_cents: parseCurrencyToCents(saleInput),
-        min_stock: parseFloat(minStock) || 0,
-        initial_stock: parseFloat(initialStock) || 0,
-        allow_fractional: allowFractional,
-      });
+      if (editingProduct) {
+        await updateProductIpc({
+          id: editingProduct.id,
+          name,
+          description: description || undefined,
+          category_id: categoryId || undefined,
+          sku: sku || undefined,
+          barcode: barcode || undefined,
+          unit_type: unitType,
+          cost_price_cents: parseCurrencyToCents(costInput),
+          sale_price_cents: parseCurrencyToCents(saleInput),
+          min_stock: parseFloat(minStock) || 0,
+          allow_fractional: allowFractional,
+          active: editingProduct.active,
+        });
+        setFeedback(`Produto '${name}' atualizado com sucesso!`);
+      } else {
+        await createProductIpc({
+          name,
+          description: description || undefined,
+          category_id: categoryId || undefined,
+          sku: sku || undefined,
+          barcode: barcode || undefined,
+          unit_type: unitType,
+          cost_price_cents: parseCurrencyToCents(costInput),
+          sale_price_cents: parseCurrencyToCents(saleInput),
+          min_stock: parseFloat(minStock) || 0,
+          initial_stock: parseFloat(initialStock) || 0,
+          allow_fractional: allowFractional,
+        });
+        setFeedback(`Produto '${name}' cadastrado com sucesso!`);
+      }
 
-      setFeedback(`Produto '${name}' cadastrado com sucesso!`);
       setShowAddModal(false);
-      setName("");
-      setDescription("");
-      setSku("");
-      setBarcode("");
-      setCostInput("");
-      setSaleInput("");
+      setEditingProduct(null);
       await loadAll();
       setTimeout(() => setFeedback(null), 3500);
     } catch (err: unknown) {
-      setErrorMsg(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao cadastrar produto");
+      setErrorMsg(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao salvar produto");
     } finally {
       setIsSaving(false);
     }
   };
 
-  const handleCreateVariant = async (e: React.FormEvent) => {
+  const handleSaveVariant = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!variantModalProduct || !variantName) return;
 
     setIsSaving(true);
     setErrorMsg(null);
     try {
-      await createVariantIpc({
-        product_id: variantModalProduct.id,
-        name: variantName,
-        sku: variantSku || undefined,
-        barcode: variantBarcode || undefined,
-        sale_price_cents: variantSaleInput ? parseCurrencyToCents(variantSaleInput) : undefined,
-        initial_stock: parseFloat(variantStock) || 0,
-        min_stock: 2,
-      });
+      if (editingVariant) {
+        await updateVariantIpc({
+          id: editingVariant.id,
+          name: variantName,
+          sku: variantSku || undefined,
+          barcode: variantBarcode || undefined,
+          cost_price_cents: variantCostInput ? parseCurrencyToCents(variantCostInput) : undefined,
+          sale_price_cents: variantSaleInput ? parseCurrencyToCents(variantSaleInput) : undefined,
+          min_stock: parseFloat(variantMinStock) || 0,
+          active: editingVariant.active,
+        });
+        setFeedback(`Variante '${variantName}' atualizada com sucesso!`);
+      } else {
+        await createVariantIpc({
+          product_id: variantModalProduct.id,
+          name: variantName,
+          sku: variantSku || undefined,
+          barcode: variantBarcode || undefined,
+          cost_price_cents: variantCostInput ? parseCurrencyToCents(variantCostInput) : undefined,
+          sale_price_cents: variantSaleInput ? parseCurrencyToCents(variantSaleInput) : undefined,
+          initial_stock: parseFloat(variantStock) || 0,
+          min_stock: parseFloat(variantMinStock) || 2,
+        });
+        setFeedback(`Variante '${variantName}' adicionada a '${variantModalProduct.name}'!`);
+      }
 
-      setFeedback(`Variante '${variantName}' adicionada a '${variantModalProduct.name}'!`);
       setVariantModalProduct(null);
-      setVariantName("");
-      setVariantSku("");
-      setVariantBarcode("");
-      setVariantSaleInput("");
-      setVariantStock("5");
+      setEditingVariant(null);
       await loadAll();
       setTimeout(() => setFeedback(null), 3500);
     } catch (err: unknown) {
-      setErrorMsg(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao cadastrar variante");
+      setErrorMsg(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao salvar variante");
     } finally {
       setIsSaving(false);
     }
@@ -202,7 +300,7 @@ export const ProductsModule: React.FC = () => {
             Cadastro de itens simples, variantes de atributos, códigos EAN/SKU e produtos por peso para balança.
           </p>
         </div>
-        <Button onClick={() => setShowAddModal(true)} className="gap-2">
+        <Button onClick={openCreateProductModal} className="gap-2">
           <Plus className="w-4 h-4" /> Novo Produto
         </Button>
       </div>
@@ -309,11 +407,19 @@ export const ProductsModule: React.FC = () => {
                           <Button
                             variant="outline"
                             size="sm"
-                            onClick={() => setVariantModalProduct(p)}
+                            onClick={() => openCreateVariantModal(p)}
                             className="text-xs gap-1"
                           >
                             <Plus className="w-3 h-3" /> Variante
                           </Button>
+                          <button
+                            type="button"
+                            onClick={() => openEditProductModal(p)}
+                            title="Editar produto"
+                            className="p-2 rounded-md text-slate-400 hover:text-[var(--primary)] hover:bg-sky-50 dark:hover:bg-sky-950/40 transition-colors cursor-pointer"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => setDeleteTarget({ type: "product", id: p.id, name: p.name })}
@@ -351,14 +457,24 @@ export const ProductsModule: React.FC = () => {
                             {v.current_stock} un
                           </td>
                           <td className="py-2.5 px-4 text-right">
-                            <button
-                              type="button"
-                              onClick={() => setDeleteTarget({ type: "variant", id: v.id, name: `${p.name} — ${v.name}` })}
-                              title="Excluir variante"
-                              className="p-1.5 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-1">
+                              <button
+                                type="button"
+                                onClick={() => openEditVariantModal(p, v)}
+                                title="Editar variante"
+                                className="p-1.5 rounded-md text-slate-400 hover:text-[var(--primary)] hover:bg-sky-50 dark:hover:bg-sky-950/40 transition-colors cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteTarget({ type: "variant", id: v.id, name: `${p.name} — ${v.name}` })}
+                                title="Excluir variante"
+                                className="p-1.5 rounded-md text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       ))}
@@ -370,15 +486,15 @@ export const ProductsModule: React.FC = () => {
         </div>
       </Card>
 
-      {/* Modal Novo Produto */}
+      {/* Modal Novo / Editar Produto */}
       {showAddModal && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl max-w-2xl w-full p-6 max-h-[90vh] overflow-y-auto">
             <h3 className="font-bold text-lg text-slate-800 dark:text-slate-100 mb-4 pb-2 border-b border-slate-100 dark:border-slate-800">
-              Cadastrar Novo Produto
+              {editingProduct ? "Editar Produto" : "Cadastrar Novo Produto"}
             </h3>
 
-            <form onSubmit={handleCreateProduct} className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <form onSubmit={handleSaveProduct} className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="md:col-span-2">
                 <Input
                   label="Nome do Produto *"
@@ -453,13 +569,22 @@ export const ProductsModule: React.FC = () => {
                 required
               />
 
-              <Input
-                label="Estoque Inicial"
-                type="number"
-                step="any"
-                value={initialStock}
-                onChange={(e) => setInitialStock(e.target.value)}
-              />
+              {!editingProduct ? (
+                <Input
+                  label="Estoque Inicial"
+                  type="number"
+                  step="any"
+                  value={initialStock}
+                  onChange={(e) => setInitialStock(e.target.value)}
+                />
+              ) : (
+                <div className="flex flex-col justify-center px-3 py-2 rounded-[var(--radius)] border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs text-slate-500">
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">
+                    Estoque atual: {editingProduct.current_stock} {editingProduct.unit_type.toLowerCase()}
+                  </span>
+                  <span>Alterações de quantidade são auditadas em Estoque & Inventário.</span>
+                </div>
+              )}
 
               <Input
                 label="Estoque Mínimo para Alerta"
@@ -482,11 +607,18 @@ export const ProductsModule: React.FC = () => {
               </div>
 
               <div className="md:col-span-2 flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-                <Button type="button" variant="outline" onClick={() => setShowAddModal(false)}>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    setShowAddModal(false);
+                    setEditingProduct(null);
+                  }}
+                >
                   Cancelar
                 </Button>
                 <Button type="submit" isLoading={isSaving}>
-                  Cadastrar Produto
+                  {editingProduct ? "Salvar Alterações" : "Cadastrar Produto"}
                 </Button>
               </div>
             </form>
@@ -494,18 +626,18 @@ export const ProductsModule: React.FC = () => {
         </div>
       )}
 
-      {/* Modal Nova Variante */}
+      {/* Modal Nova / Editar Variante */}
       {variantModalProduct && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl max-w-md w-full p-6">
             <h3 className="font-bold text-lg text-slate-800 dark:text-slate-100 mb-1">
-              Nova Variante
+              {editingVariant ? "Editar Variante" : "Nova Variante"}
             </h3>
             <p className="text-xs text-slate-400 mb-4 pb-2 border-b border-slate-100 dark:border-slate-800">
               Produto pai: <strong>{variantModalProduct.name}</strong>
             </p>
 
-            <form onSubmit={handleCreateVariant} className="flex flex-col gap-4">
+            <form onSubmit={handleSaveVariant} className="flex flex-col gap-4">
               <Input
                 label="Nome da Variante *"
                 value={variantName}
@@ -530,26 +662,50 @@ export const ProductsModule: React.FC = () => {
               />
 
               <Input
+                label="Preço de Custo Próprio (R$ - opcional)"
+                value={variantCostInput}
+                onChange={(e) => setVariantCostInput(e.target.value)}
+                placeholder={`Se vazio, usa ${formatCurrency(variantModalProduct.cost_price_cents)}`}
+              />
+
+              <Input
                 label="Preço de Venda Próprio (R$ - opcional)"
                 value={variantSaleInput}
                 onChange={(e) => setVariantSaleInput(e.target.value)}
                 placeholder={`Se vazio, usa ${formatCurrency(variantModalProduct.sale_price_cents)}`}
               />
 
+              {!editingVariant && (
+                <Input
+                  label="Estoque Inicial da Variante"
+                  type="number"
+                  step="any"
+                  value={variantStock}
+                  onChange={(e) => setVariantStock(e.target.value)}
+                />
+              )}
+
               <Input
-                label="Estoque Inicial da Variante"
+                label="Estoque Mínimo da Variante"
                 type="number"
                 step="any"
-                value={variantStock}
-                onChange={(e) => setVariantStock(e.target.value)}
+                value={variantMinStock}
+                onChange={(e) => setVariantMinStock(e.target.value)}
               />
 
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-                <Button type="button" variant="outline" onClick={() => setVariantModalProduct(null)}>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => {
+                    setVariantModalProduct(null);
+                    setEditingVariant(null);
+                  }}
+                >
                   Cancelar
                 </Button>
                 <Button type="submit" isLoading={isSaving}>
-                  Adicionar Variante
+                  {editingVariant ? "Salvar Alterações" : "Adicionar Variante"}
                 </Button>
               </div>
             </form>
