@@ -1,3 +1,4 @@
+use konnexy_pdv_core_lib::auth::verify_password;
 use konnexy_pdv_core_lib::db::migrations::run_migrations;
 use rusqlite::Connection;
 
@@ -5,15 +6,15 @@ use rusqlite::Connection;
 fn test_migrations_create_tables_and_indices() {
     let mut conn = Connection::open_in_memory().expect("Falha ao abrir SQLite em memória");
     
-    // Executar migrações v1
+    // Executar migrações
     run_migrations(&mut conn).expect("Falha ao executar migrations");
 
-    // Verificar se a tabela schema_migrations registrou a versão 4
+    // Verificar se a tabela schema_migrations registrou a versão 5
     let version: i64 = conn
         .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
         .expect("Tabela schema_migrations não encontrada");
 
-    assert_eq!(version, 4, "A versão da migration deve ser 4");
+    assert_eq!(version, 5, "A versão da migration deve ser 5");
 
     // Re-executar migrations deve ser idempotente (sem erro)
     run_migrations(&mut conn).expect("Re-execução de migrations deve ser idempotente");
@@ -48,9 +49,12 @@ fn test_migrations_create_tables_and_indices() {
     assert!(tables.contains(&"accounts_receivable".to_string()));
     assert!(tables.contains(&"sync_settings".to_string()));
 
-    // Verificar usuário admin padrão
-    let admin_count: i64 = conn
-        .query_row("SELECT count(*) FROM users WHERE username = 'admin'", [], |r| r.get(0))
-        .expect("Erro ao consultar tabela users");
-    assert_eq!(admin_count, 1, "Usuário admin deve ter sido semeado automaticamente");
+    // Verificar usuário admin padrão e validar login real com a senha inicial admin123
+    let admin_hash: String = conn
+        .query_row("SELECT password_hash FROM users WHERE username = 'admin'", [], |r| r.get(0))
+        .expect("Usuário admin deve ter sido semeado automaticamente");
+    assert!(
+        verify_password("admin123", &admin_hash),
+        "Hash semeado do usuário admin deve autenticar com admin123"
+    );
 }

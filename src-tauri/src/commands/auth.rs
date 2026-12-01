@@ -286,7 +286,7 @@ pub fn update_user(
             ).map_err(|e| e.to_string())?;
         } else {
             tx.execute(
-                "UPDATE users SET name = ?1, role = ?2, pin_code = ?3, active = ?4, updated_at = ?5 WHERE id = ?7",
+                "UPDATE users SET name = ?1, role = ?2, pin_code = ?3, active = ?4, updated_at = ?5 WHERE id = ?6",
                 params![payload.name, payload.role, payload.pin_code, payload.active as i64, now, payload.id],
             ).map_err(|e| e.to_string())?;
         }

@@ -282,7 +282,7 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
                 'usr-admin-01',
                 'Administrador do Sistema',
                 'admin',
-                'sha256$1000$konnexy_salt_seed_2026$83103fe36691c49b0ff64205510657a07775960ce017833075b349cae22bc7ad',
+                'sha256$1000$konnexy_salt_seed_2026$fa14d33145705179267e0a7157d06d7632062db7419c157860121ab78fee74df',
                 'admin',
                 '1234',
                 1,
@@ -490,6 +490,26 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
 
             INSERT INTO schema_migrations (version, applied_at)
             VALUES (4, datetime('now'));
+            "
+        )?;
+
+        tx.commit()?;
+    }
+
+    if current_version < 5 {
+        let tx = conn.transaction()?;
+
+        tx.execute_batch(
+            "
+            -- Migration 5: corrigir hash inicial incorreto do usuário admin sem sobrescrever senhas já alteradas
+            UPDATE users
+            SET password_hash = 'sha256$1000$konnexy_salt_seed_2026$fa14d33145705179267e0a7157d06d7632062db7419c157860121ab78fee74df',
+                updated_at = datetime('now')
+            WHERE id = 'usr-admin-01'
+              AND password_hash = 'sha256$1000$konnexy_salt_seed_2026$83103fe36691c49b0ff64205510657a07775960ce017833075b349cae22bc7ad';
+
+            INSERT INTO schema_migrations (version, applied_at)
+            VALUES (5, datetime('now'));
             "
         )?;
 
