@@ -7,7 +7,6 @@
     },
     "gateway": {
       "root": "apps/gateway",
-      "runtime": "nodejs",
       "bindings": [
         {
           "type": "service",
@@ -18,8 +17,7 @@
       ]
     },
     "core": {
-      "root": "apps/core",
-      "runtime": "nodejs"
+      "root": "apps/core"
     }
   },
   "rewrites": [
