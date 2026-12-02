@@ -11,7 +11,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, createPrivateKey, sign as cryptoSign } from "node:crypto";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -101,10 +101,28 @@ function main() {
   }
 
   const brandSlug = brand.brandId.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
-  const identifier = `com.${brandSlug || "konnexy"}.pdvcore`;
+  if (!brandSlug || brandSlug.length < 3) {
+    console.error("[White Label Build] ERRO: brandId deve gerar um slug válido com ao menos 3 caracteres alfanuméricos.");
+    process.exit(1);
+  }
+  const identifier =
+    typeof brand.identifier === "string" && /^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*){2,}$/.test(brand.identifier.trim())
+      ? brand.identifier.trim()
+      : `com.${brandSlug}.pdvcore`;
+
+  const isCustomBrandFile = path.resolve(sourceBrandFile) !== path.resolve(defaultBrandFile);
+  if (isCustomBrandFile && identifier === "com.konnexydefault.pdvcore") {
+    console.error(
+      "[White Label Build] ERRO: Clientes White Label devem possuir brandId/identifier exclusivo para garantir isolamento do diretório %APPDATA%."
+    );
+    process.exit(1);
+  }
+
   const outDir = outDirArg
     ? path.resolve(rootDir, outDirArg)
     : path.join(rootDir, "dist-installers", brand.brandId.trim().toLowerCase());
+  const isolatedDataDir = `%APPDATA%\\${identifier}`;
+  const updateBaseUrl = getArg("--update-base-url=") || "";
 
   console.log("==============================================================");
   console.log("  KONNEXY PDV CORE — GERADOR DE INSTALADORES WHITE LABEL      ");
@@ -112,6 +130,7 @@ function main() {
   console.log(`Marca:        ${brand.appName} (${brand.companyName})`);
   console.log(`Brand ID:     ${brand.brandId}`);
   console.log(`Identifier:   ${identifier}`);
+  console.log(`Dados Locais: ${isolatedDataDir}\\pdv_core.db (preservado em upgrades)`);
   console.log(`Ed25519 Pub:  ${PUBKEY_HEX_RE.test(cleanPubKey) ? `${cleanPubKey.slice(0, 12)}... (64 hex)` : "NÃO CONFIGURADA"}`);
   console.log(`Saída:        ${outDir}`);
 
@@ -191,24 +210,52 @@ function main() {
     }
 
     fs.writeFileSync(path.join(outDir, "SHA256SUMS.txt"), `${checksumLines.join("\n")}\n`, "utf-8");
-    fs.writeFileSync(
-      path.join(outDir, "release-manifest.json"),
-      JSON.stringify(
-        {
-          brandId: brand.brandId,
-          appName: brand.appName,
-          companyName: brand.companyName,
-          identifier,
-          version: tauriConfig.version,
-          ed25519PublicKeyEmbedded: PUBKEY_HEX_RE.test(cleanPubKey),
-          generatedAt: new Date().toISOString(),
-          artifacts,
+    const manifestData = {
+      brandId: brand.brandId,
+      appName: brand.appName,
+      companyName: brand.companyName,
+      identifier,
+      isolatedDataDir,
+      preservesDatabaseOnUpgrade: true,
+      version: tauriConfig.version,
+      ed25519PublicKeyEmbedded: PUBKEY_HEX_RE.test(cleanPubKey),
+      generatedAt: new Date().toISOString(),
+      artifacts,
+    };
+
+    fs.writeFileSync(path.join(outDir, "release-manifest.json"), JSON.stringify(manifestData, null, 2), "utf-8");
+
+    // Manifesto de atualização assinável (latest.json) compatível com atualização verificada sem serviço pago
+    const primaryExe = artifacts.find((a) => a.filename.toLowerCase().endsWith(".exe")) || artifacts[0];
+    const updatePayload = {
+      version: tauriConfig.version,
+      identifier,
+      pub_date: new Date().toISOString(),
+      notes: `Atualização ${brand.appName} v${tauriConfig.version} (preserva banco SQLite local e configurações).`,
+      platforms: {
+        "windows-x86_64": {
+          filename: primaryExe.filename,
+          url: updateBaseUrl ? `${updateBaseUrl.replace(/\/$/, "")}/${primaryExe.filename}` : primaryExe.filename,
+          sha256: primaryExe.sha256,
+          size_bytes: primaryExe.sizeBytes,
         },
-        null,
-        2
-      ),
-      "utf-8"
-    );
+      },
+    };
+
+    // Assinatura Ed25519 opcional do manifesto de atualização (sem exigir certificado pago)
+    const updaterKeyHex = (process.env.KONNEXY_UPDATER_ED25519_PRIVATE_KEY || "").trim();
+    if (/^[0-9a-fA-F]{64}$/.test(updaterKeyHex)) {
+      const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+      const privKey = createPrivateKey({
+        key: Buffer.concat([pkcs8Prefix, Buffer.from(updaterKeyHex, "hex")]),
+        format: "der",
+        type: "pkcs8",
+      });
+      const sig = cryptoSign(null, Buffer.from(JSON.stringify(updatePayload)), privKey).toString("hex");
+      updatePayload.signature_ed25519 = sig;
+    }
+
+    fs.writeFileSync(path.join(outDir, "latest.json"), JSON.stringify(updatePayload, null, 2), "utf-8");
 
     console.log(`\n✔ Instaladores personalizados gravados em: ${outDir}`);
     for (const a of artifacts) {

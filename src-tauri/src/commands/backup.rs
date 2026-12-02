@@ -41,6 +41,16 @@ pub struct BackupVerificationReport {
     pub total_sales: i64,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct BackupScheduleSettings {
+    pub auto_enabled: bool,
+    pub interval_hours: i64,
+    pub retention_count: i64,
+    pub custom_dir: String,
+    pub last_auto_backup_at: Option<String>,
+    pub updated_at: Option<String>,
+}
+
 pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| format!("Erro ao ler arquivo de backup: {}", e))?;
     let mut hasher = Sha256::new();
@@ -366,4 +376,156 @@ pub fn validate_and_restore_backup(
     restore_backup_into_conn(&mut conn, &backup_dir, &PathBuf::from(backup_file_path))?;
 
     Ok(true)
+}
+
+pub fn load_backup_settings_in_conn(conn: &Connection) -> BackupScheduleSettings {
+    conn.query_row(
+        "SELECT auto_enabled, interval_hours, retention_count, custom_dir, last_auto_backup_at, updated_at
+         FROM backup_settings WHERE id = 1",
+        [],
+        |r| {
+            Ok(BackupScheduleSettings {
+                auto_enabled: r.get::<_, i64>(0)? != 0,
+                interval_hours: r.get(1)?,
+                retention_count: r.get(2)?,
+                custom_dir: r.get(3)?,
+                last_auto_backup_at: r.get(4).ok().flatten(),
+                updated_at: r.get(5).ok(),
+            })
+        },
+    )
+    .unwrap_or(BackupScheduleSettings {
+        auto_enabled: true,
+        interval_hours: 24,
+        retention_count: 14,
+        custom_dir: String::new(),
+        last_auto_backup_at: None,
+        updated_at: None,
+    })
+}
+
+/// Executa backup automático agendado quando o intervalo configurado vencer,
+/// aplicando política de retenção apenas sobre snapshots `auto_konnexy_*.kdb`.
+pub fn maybe_run_auto_backup_in_conn(
+    conn: &Connection,
+    default_backup_dir: &Path,
+) -> Result<Option<BackupMetadata>, String> {
+    let settings = load_backup_settings_in_conn(conn);
+    if !settings.auto_enabled {
+        return Ok(None);
+    }
+
+    let now = chrono::Utc::now();
+    let interval_secs = (settings.interval_hours.clamp(1, 720)) * 3600;
+    if let Some(ref last_str) = settings.last_auto_backup_at {
+        if let Ok(last_dt) = chrono::DateTime::parse_from_rfc3339(last_str) {
+            let elapsed = (now - last_dt.with_timezone(&chrono::Utc)).num_seconds();
+            if elapsed < interval_secs {
+                return Ok(None);
+            }
+        }
+    }
+
+    let target_dir = if !settings.custom_dir.trim().is_empty() {
+        PathBuf::from(settings.custom_dir.trim())
+    } else {
+        default_backup_dir.to_path_buf()
+    };
+
+    let meta = create_backup_from_conn(conn, &target_dir, "auto_konnexy")?;
+    let now_iso = now.to_rfc3339();
+    let _ = conn.execute(
+        "UPDATE backup_settings SET last_auto_backup_at = ?1, updated_at = ?1 WHERE id = 1",
+        params![now_iso],
+    );
+
+    // Aplicar retenção nos backups automáticos excedentes
+    let retention = settings.retention_count.clamp(1, 365) as usize;
+    if let Ok(entries) = fs::read_dir(&target_dir) {
+        let mut auto_files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().and_then(|e| e.to_str()) == Some("kdb")
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.starts_with("auto_konnexy_"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        auto_files.sort();
+        auto_files.reverse();
+        if auto_files.len() > retention {
+            for old in auto_files.into_iter().skip(retention) {
+                let _ = fs::remove_file(&old);
+                let _ = fs::remove_file(old.with_extension("kdb.json"));
+            }
+        }
+    }
+
+    Ok(Some(meta))
+}
+
+#[tauri::command]
+pub fn get_backup_settings(
+    db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+) -> Result<BackupScheduleSettings, String> {
+    session.require_authenticated()?;
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    Ok(load_backup_settings_in_conn(&conn))
+}
+
+#[tauri::command]
+pub fn save_backup_settings(
+    db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    auto_enabled: bool,
+    interval_hours: i64,
+    retention_count: i64,
+    custom_dir: Option<String>,
+) -> Result<BackupScheduleSettings, String> {
+    let actor = session.require_permission("settings.manage")?;
+    let safe_interval = interval_hours.clamp(1, 720);
+    let safe_retention = retention_count.clamp(1, 365);
+    let safe_dir = custom_dir.unwrap_or_default().trim().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+
+    let conn = db.conn.lock().map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO backup_settings (id, auto_enabled, interval_hours, retention_count, custom_dir, updated_at)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET
+           auto_enabled = excluded.auto_enabled,
+           interval_hours = excluded.interval_hours,
+           retention_count = excluded.retention_count,
+           custom_dir = excluded.custom_dir,
+           updated_at = excluded.updated_at",
+        params![
+            if auto_enabled { 1 } else { 0 },
+            safe_interval,
+            safe_retention,
+            safe_dir,
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let _ = conn.execute(
+        "INSERT INTO audit_logs (id, user_id, action, entity_name, entity_id, details_json, ip_or_terminal, created_at)
+         VALUES (?1, ?2, 'UPDATE_BACKUP_SETTINGS', 'backup_settings', '1', ?3, 'local', ?4)",
+        params![
+            Uuid::new_v4().to_string(),
+            actor.id,
+            serde_json::json!({
+                "auto_enabled": auto_enabled,
+                "interval_hours": safe_interval,
+                "retention_count": safe_retention
+            })
+            .to_string(),
+            now
+        ],
+    );
+
+    Ok(load_backup_settings_in_conn(&conn))
 }

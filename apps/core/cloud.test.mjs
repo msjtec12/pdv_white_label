@@ -416,6 +416,52 @@ test('Gateway -> Core (PDV_CORE_URL) full commercial flow: CSRF, scrypt login, E
     assert.equal(pullCaixa2Json.events[0].event_id, eventId);
     assert.equal(pullCaixa2Json.events[0].source_installation_id, installationId);
 
+    // 6c. Isolamento estrito multi-tenant (P1): Empresa B NÃO pode ver eventos da Empresa A nem emitir licença cruzada
+    const compBRes = await fetch(`${gateway.url}/api/admin/companies`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-PDV-Request': '1', Cookie: sessionCookie },
+      body: JSON.stringify({ name: 'Farmácia Concorrente B', tax_id: '98765432000188' }),
+    });
+    assert.equal(compBRes.status, 201);
+    const { id: companyBId } = await compBRes.json();
+
+    const instBRes = await fetch(`${gateway.url}/api/admin/installations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-PDV-Request': '1', Cookie: sessionCookie },
+      body: JSON.stringify({ company_id: companyBId, machine_id: 'KNX-9999-8888-7777', label: 'Caixa B1' }),
+    });
+    assert.equal(instBRes.status, 201);
+    const { id: installationBId } = await instBRes.json();
+
+    const tokenBRes = await fetch(`${gateway.url}/api/admin/installations/${installationBId}/sync-token`, {
+      method: 'POST',
+      headers: { 'X-PDV-Request': '1', Cookie: sessionCookie },
+    });
+    const { sync_token: syncTokenB } = await tokenBRes.json();
+
+    // Empresa B puxa eventos -> deve receber ZERO eventos da Empresa A
+    const pullCompanyB = await fetch(`${gateway.url}/api/sync/events`, {
+      headers: { Authorization: `Bearer ${syncTokenB}` },
+    });
+    assert.equal(pullCompanyB.status, 200);
+    const pullCompanyBJson = await pullCompanyB.json();
+    assert.equal(pullCompanyBJson.events.length, 0, 'Isolamento multi-tenant: Empresa B jamais pode ler eventos da Empresa A');
+
+    // Tentativa de emitir licença para instalação da Empresa A usando company_id da Empresa B deve falhar (400/404)
+    const crossTenantLic = await fetch(`${gateway.url}/api/admin/licenses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-PDV-Request': '1', Cookie: sessionCookie },
+      body: JSON.stringify({
+        company_id: companyBId,
+        installation_id: installationId, // pertence à Empresa A!
+        plan: 'Profissional',
+        max_terminals: 1,
+        expires_at: '2027-12-31',
+        modules_enabled: ['pos'],
+      }),
+    });
+    assert.ok(crossTenantLic.status === 400 || crossTenantLic.status === 404, 'Licença cruzada entre empresas deve ser rejeitada');
+
     // 7. Logout invalida sessão
     const logoutRes = await fetch(`${gateway.url}/api/admin/logout`, {
       method: 'POST',

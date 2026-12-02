@@ -603,5 +603,42 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    if current_version < 8 {
+        let tx = conn.transaction()?;
+
+        tx.execute_batch(
+            "
+            -- Migration 8 (P1/P2): configuração de backup automático + índices compostos de performance
+            CREATE TABLE IF NOT EXISTS backup_settings (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                auto_enabled INTEGER NOT NULL DEFAULT 1,
+                interval_hours INTEGER NOT NULL DEFAULT 24,
+                retention_count INTEGER NOT NULL DEFAULT 14,
+                custom_dir TEXT NOT NULL DEFAULT '',
+                last_auto_backup_at TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            INSERT OR IGNORE INTO backup_settings (id, auto_enabled, interval_hours, retention_count, custom_dir, updated_at)
+            VALUES (1, 1, 24, 14, '', datetime('now'));
+
+            -- Índices compostos aditivos para relatórios, auditoria, catálogo e fechamento de caixa (P2)
+            CREATE INDEX IF NOT EXISTS idx_sales_status_created ON sales(status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_sale_items_sale ON sale_items(sale_id);
+            CREATE INDEX IF NOT EXISTS idx_sale_items_product ON sale_items(product_id);
+            CREATE INDEX IF NOT EXISTS idx_sale_payments_sale ON sale_payments(sale_id);
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_products_active_deleted ON products(deleted_at, active, name);
+            CREATE INDEX IF NOT EXISTS idx_cash_movements_session ON cash_movements(session_id, type);
+
+            INSERT INTO schema_migrations (version, applied_at)
+            VALUES (8, datetime('now'));
+            "
+        )?;
+
+        tx.commit()?;
+    }
+
     Ok(())
 }

@@ -4,9 +4,46 @@ use konnexy_pdv_core_lib::commands::sync::{
 use konnexy_pdv_core_lib::db::migrations::run_migrations;
 use rusqlite::Connection;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::thread;
+use std::time::Duration;
 use uuid::Uuid;
+
+fn read_http_request(stream: &mut TcpStream) -> String {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut content_len: usize = 0;
+    let mut header_end: Option<usize> = None;
+
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                data.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let end = pos + 4;
+                        header_end = Some(end);
+                        let headers = String::from_utf8_lossy(&data[..end]).to_lowercase();
+                        for line in headers.lines() {
+                            if let Some(val) = line.strip_prefix("content-length:") {
+                                content_len = val.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(end) = header_end {
+                    if data.len() >= end + content_len {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&data).to_string()
+}
 
 #[test]
 fn test_real_http_sync_idempotency_and_offline_preservation() {
@@ -50,9 +87,7 @@ fn test_real_http_sync_idempotency_and_offline_preservation() {
 
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 4096];
-        let n = stream.read(&mut buf).unwrap();
-        let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+        let req_str = read_http_request(&mut stream);
         assert!(req_str.contains("POST /api/sync/events"));
         assert!(req_str.contains("Authorization: Bearer knx_sync_valid_token"));
 
@@ -66,6 +101,8 @@ fn test_real_http_sync_idempotency_and_offline_preservation() {
             body
         );
         stream.write_all(resp.as_bytes()).unwrap();
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
     });
 
     let synced = process_sync_queue_in_conn(

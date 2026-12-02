@@ -17,6 +17,7 @@ export interface SyncSettingsView {
   api_url: string;
   installation_id: string;
   has_token: boolean;
+  token_protected_dpapi?: boolean;
   enabled: boolean;
   multi_terminal_enabled: boolean;
   last_pull_cursor: string;
@@ -52,6 +53,12 @@ export interface SyncStatusOverview {
   last_pull_cursor: string;
   is_online: boolean;
   is_configured: boolean;
+  is_syncing?: boolean;
+  worker_active?: boolean;
+  consecutive_failures?: number;
+  next_retry_at?: string | null;
+  last_error?: string | null;
+  token_protected_dpapi?: boolean;
   multi_terminal_enabled: boolean;
   api_url: string;
   recent_items: SyncQueueItem[];

@@ -184,8 +184,29 @@ export const SyncModule: React.FC = () => {
             Sincronização Remota & Fila Offline-First
           </h1>
           <p className="text-sm text-slate-500">
-            Operação 100% autônoma no SQLite local com envio autenticado e modo multi-caixa opcional.
+            Operação 100% autônoma no SQLite local com envio autenticado, worker automático em segundo plano e proteção Windows DPAPI.
           </p>
+          {syncStatus && (
+            <div className="flex flex-wrap items-center gap-2 mt-2">
+              <Badge variant={syncStatus.worker_active ? "success" : "neutral"} className="text-[11px]">
+                Worker em Segundo Plano: {syncStatus.worker_active ? "Ativo" : "Aguardando"}
+              </Badge>
+              <Badge variant={syncStatus.token_protected_dpapi ? "success" : "warning"} className="text-[11px]">
+                Token: {syncStatus.token_protected_dpapi ? "Protegido via Windows DPAPI" : hasToken ? "Configurado" : "Não configurado"}
+              </Badge>
+              {syncStatus.is_syncing && (
+                <Badge variant="default" className="text-[11px]">
+                  Sincronização em andamento...
+                </Badge>
+              )}
+              {(syncStatus.consecutive_failures ?? 0) > 0 && syncStatus.next_retry_at && (
+                <Badge variant="warning" className="text-[11px]">
+                  Backoff ({syncStatus.consecutive_failures} falha(s)) • Próxima tentativa:{" "}
+                  {new Date(syncStatus.next_retry_at).toLocaleTimeString("pt-BR")}
+                </Badge>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

@@ -1,26 +1,60 @@
-import { useState } from "react";
+import { useState, lazy, Suspense } from "react";
 import { WhiteLabelProvider } from "./white-label/WhiteLabelContext";
 import { AuthProvider, useAuth } from "./auth/AuthContext";
 import { Navbar } from "./design-system/components/Navbar";
 import { Sidebar, NavItemKey } from "./design-system/components/Sidebar";
 import { DashboardModule } from "./modules/dashboard/DashboardModule";
 import { PosModule } from "./modules/pos/PosModule";
-import { ProductsModule } from "./modules/products/ProductsModule";
-import { InventoryModule } from "./modules/inventory/InventoryModule";
-import { PurchasesModule } from "./modules/purchases/PurchasesModule";
-import { SuppliersModule } from "./modules/suppliers/SuppliersModule";
-import { CustomersModule } from "./modules/customers/CustomersModule";
-import { FinancialModule } from "./modules/financial/FinancialModule";
-import { ReportsModule } from "./modules/reports/ReportsModule";
-import { BackupModule } from "./modules/backup/BackupModule";
-import { SyncModule } from "./modules/sync/SyncModule";
-import { LicenseModule } from "./modules/license/LicenseModule";
-import { UsersModule } from "./modules/users/UsersModule";
-import { SettingsModule } from "./modules/settings/SettingsModule";
-import { AuditModule } from "./modules/audit/AuditModule";
 import { LoginView } from "./modules/auth/LoginView";
 import { LockScreen } from "./modules/auth/LockScreen";
 import { FirstAccessWizard } from "./modules/onboarding/FirstAccessWizard";
+
+// Lazy loading dos módulos secundários (P2 Performance — code splitting automático)
+const ProductsModule = lazy(() =>
+  import("./modules/products/ProductsModule").then((m) => ({ default: m.ProductsModule }))
+);
+const InventoryModule = lazy(() =>
+  import("./modules/inventory/InventoryModule").then((m) => ({ default: m.InventoryModule }))
+);
+const PurchasesModule = lazy(() =>
+  import("./modules/purchases/PurchasesModule").then((m) => ({ default: m.PurchasesModule }))
+);
+const SuppliersModule = lazy(() =>
+  import("./modules/suppliers/SuppliersModule").then((m) => ({ default: m.SuppliersModule }))
+);
+const CustomersModule = lazy(() =>
+  import("./modules/customers/CustomersModule").then((m) => ({ default: m.CustomersModule }))
+);
+const FinancialModule = lazy(() =>
+  import("./modules/financial/FinancialModule").then((m) => ({ default: m.FinancialModule }))
+);
+const ReportsModule = lazy(() =>
+  import("./modules/reports/ReportsModule").then((m) => ({ default: m.ReportsModule }))
+);
+const BackupModule = lazy(() =>
+  import("./modules/backup/BackupModule").then((m) => ({ default: m.BackupModule }))
+);
+const SyncModule = lazy(() =>
+  import("./modules/sync/SyncModule").then((m) => ({ default: m.SyncModule }))
+);
+const LicenseModule = lazy(() =>
+  import("./modules/license/LicenseModule").then((m) => ({ default: m.LicenseModule }))
+);
+const UsersModule = lazy(() =>
+  import("./modules/users/UsersModule").then((m) => ({ default: m.UsersModule }))
+);
+const SettingsModule = lazy(() =>
+  import("./modules/settings/SettingsModule").then((m) => ({ default: m.SettingsModule }))
+);
+const AuditModule = lazy(() =>
+  import("./modules/audit/AuditModule").then((m) => ({ default: m.AuditModule }))
+);
+
+const ModuleFallback = () => (
+  <div className="p-8 flex items-center justify-center text-sm text-slate-400">
+    Carregando módulo...
+  </div>
+);
 
 export function AppContent() {
   const { isAuthenticated, isLocked, isLoadingAuth, setupStatus } = useAuth();
@@ -55,19 +89,21 @@ export function AppContent() {
         <main className="flex-1 overflow-y-auto bg-slate-100/60 dark:bg-slate-950">
           {currentTab === "dashboard" && <DashboardModule />}
           {currentTab === "pos" && <PosModule />}
-          {currentTab === "products" && <ProductsModule />}
-          {currentTab === "inventory" && <InventoryModule />}
-          {currentTab === "purchases" && <PurchasesModule />}
-          {currentTab === "suppliers" && <SuppliersModule />}
-          {currentTab === "customers" && <CustomersModule />}
-          {currentTab === "financial" && <FinancialModule />}
-          {currentTab === "reports" && <ReportsModule />}
-          {currentTab === "backup" && <BackupModule />}
-          {currentTab === "sync" && <SyncModule />}
-          {currentTab === "license" && <LicenseModule />}
-          {currentTab === "users" && <UsersModule />}
-          {currentTab === "settings" && <SettingsModule />}
-          {currentTab === "audit" && <AuditModule />}
+          <Suspense fallback={<ModuleFallback />}>
+            {currentTab === "products" && <ProductsModule />}
+            {currentTab === "inventory" && <InventoryModule />}
+            {currentTab === "purchases" && <PurchasesModule />}
+            {currentTab === "suppliers" && <SuppliersModule />}
+            {currentTab === "customers" && <CustomersModule />}
+            {currentTab === "financial" && <FinancialModule />}
+            {currentTab === "reports" && <ReportsModule />}
+            {currentTab === "backup" && <BackupModule />}
+            {currentTab === "sync" && <SyncModule />}
+            {currentTab === "license" && <LicenseModule />}
+            {currentTab === "users" && <UsersModule />}
+            {currentTab === "settings" && <SettingsModule />}
+            {currentTab === "audit" && <AuditModule />}
+          </Suspense>
         </main>
       </div>
     </div>

@@ -432,3 +432,21 @@ export async function updateVariantIpc(payload: UpdateVariantPayload): Promise<V
   }
   throw new Error("Variante não encontrada");
 }
+
+export interface CsvImportSummary {
+  imported_count: number;
+  skipped_count: number;
+  errors: string[];
+}
+
+export async function importProductsCsvIpc(csvContent: string): Promise<CsvImportSummary> {
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<CsvImportSummary>("import_products_csv", { csvContent });
+  }
+  const lines = csvContent
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return { imported_count: Math.max(0, lines.length - 1), skipped_count: 0, errors: [] };
+}

@@ -13,12 +13,12 @@ fn test_migrations_create_tables_and_indices() {
     // Executar migrações
     run_migrations(&mut conn).expect("Falha ao executar migrations");
 
-    // Verificar se a tabela schema_migrations registrou a versão 7
+    // Verificar se a tabela schema_migrations registrou a versão 8
     let version: i64 = conn
         .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
         .expect("Tabela schema_migrations não encontrada");
 
-    assert_eq!(version, 7, "A versão da migration deve ser 7");
+    assert_eq!(version, 8, "A versão da migration deve ser 8");
 
     // Re-executar migrations deve ser idempotente (sem erro)
     run_migrations(&mut conn).expect("Re-execução de migrations deve ser idempotente");

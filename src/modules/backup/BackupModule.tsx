@@ -16,7 +16,9 @@ import {
   BackupMetadata, 
   createBackupIpc, 
   listBackupsIpc, 
-  validateAndRestoreBackupIpc 
+  validateAndRestoreBackupIpc,
+  getBackupSettingsIpc,
+  saveBackupSettingsIpc,
 } from "../../services/backup";
 
 export const BackupModule: React.FC = () => {
@@ -26,6 +28,14 @@ export const BackupModule: React.FC = () => {
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  // Agendamento de backup automático (P1)
+  const [autoEnabled, setAutoEnabled] = useState(true);
+  const [intervalHours, setIntervalHours] = useState(24);
+  const [retentionCount, setRetentionCount] = useState(14);
+  const [customDir, setCustomDir] = useState("");
+  const [lastAutoBackupAt, setLastAutoBackupAt] = useState<string | null>(null);
+  const [isSavingSchedule, setIsSavingSchedule] = useState(false);
+
   // Modal de Restauração
   const [targetRestore, setTargetRestore] = useState<BackupMetadata | null>(null);
   const [restoreConfirmText, setRestoreConfirmText] = useState("");
@@ -33,12 +43,47 @@ export const BackupModule: React.FC = () => {
   const loadBackups = async () => {
     setIsLoading(true);
     try {
-      const list = await listBackupsIpc();
+      const [list, schedule] = await Promise.all([
+        listBackupsIpc(),
+        getBackupSettingsIpc().catch(() => null),
+      ]);
       setBackups(list);
+      if (schedule) {
+        setAutoEnabled(schedule.auto_enabled);
+        setIntervalHours(schedule.interval_hours);
+        setRetentionCount(schedule.retention_count);
+        setCustomDir(schedule.custom_dir || "");
+        setLastAutoBackupAt(schedule.last_auto_backup_at || null);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Erro ao carregar lista de backups");
     } finally {
       setIsLoading(false);
+    }
+  };
+
+  const handleSaveSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSavingSchedule(true);
+    setError(null);
+    try {
+      const saved = await saveBackupSettingsIpc(
+        autoEnabled,
+        Number(intervalHours) || 24,
+        Number(retentionCount) || 14,
+        customDir.trim() || undefined
+      );
+      setAutoEnabled(saved.auto_enabled);
+      setIntervalHours(saved.interval_hours);
+      setRetentionCount(saved.retention_count);
+      setCustomDir(saved.custom_dir || "");
+      setLastAutoBackupAt(saved.last_auto_backup_at || null);
+      setFeedback("Política de backup automático salva com sucesso!");
+      setTimeout(() => setFeedback(null), 4000);
+    } catch (err) {
+      setError(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao salvar política de backup");
+    } finally {
+      setIsSavingSchedule(false);
     }
   };
 
@@ -165,6 +210,71 @@ export const BackupModule: React.FC = () => {
           </span>
         </div>
       </div>
+
+      {/* Configuração de Backup Automático (P1) */}
+      <form
+        onSubmit={handleSaveSchedule}
+        className="p-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs flex flex-col gap-4"
+      >
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-bold text-slate-800 dark:text-slate-100">
+              Agendamento de Backup Automático & Retenção
+            </h3>
+            <p className="text-xs text-slate-400">
+              Executado automaticamente em segundo plano sem travar o caixa.
+              {lastAutoBackupAt && ` Último automático: ${new Date(lastAutoBackupAt).toLocaleString("pt-BR")}`}
+            </p>
+          </div>
+          <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={autoEnabled}
+              onChange={(e) => setAutoEnabled(e.target.checked)}
+              className="rounded text-[var(--primary)]"
+            />
+            Backup automático ativo
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+          <div className="flex flex-col gap-1">
+            <label className="text-[11px] font-semibold text-slate-500">Intervalo (horas)</label>
+            <input
+              type="number"
+              min={1}
+              max={720}
+              value={intervalHours}
+              onChange={(e) => setIntervalHours(Number(e.target.value))}
+              className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label className="text-[11px] font-semibold text-slate-500">Retenção (máx. cópias auto)</label>
+            <input
+              type="number"
+              min={1}
+              max={365}
+              value={retentionCount}
+              onChange={(e) => setRetentionCount(Number(e.target.value))}
+              className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+            />
+          </div>
+          <div className="flex flex-col gap-1">
+            <label className="text-[11px] font-semibold text-slate-500">Pasta externa opcional (ex: D:\BackupsPDV)</label>
+            <input
+              type="text"
+              value={customDir}
+              onChange={(e) => setCustomDir(e.target.value)}
+              placeholder="Padrão: %APPDATA%\...\backups"
+              className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+            />
+          </div>
+          <Button type="submit" isLoading={isSavingSchedule} className="text-xs font-bold">
+            Salvar Política Automática
+          </Button>
+        </div>
+      </form>
 
       {/* Tabela de Backups Realizados */}
       <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden bg-white dark:bg-slate-900 shadow-xs">

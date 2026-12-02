@@ -216,24 +216,24 @@ pub fn list_products(
         })
         .map_err(|e| e.to_string())?;
 
-    let mut products = Vec::new();
+    let mut prod_rows: Vec<_> = prod_iter.filter_map(Result::ok).collect();
+    drop(stmt);
 
-    for p in prod_iter.filter_map(Result::ok) {
-        let (id, category_id, category_name, name, description, sku, barcode, unit_type,
-             cost_price_cents, sale_price_cents, min_stock, current_stock, allow_fractional, active) = p;
-
-        // Buscar variantes do produto
+    // Eliminar N+1 (P2): carregar todas as variantes ativas em uma única consulta agrupada por product_id
+    let mut variants_by_product: std::collections::HashMap<String, Vec<VariantDetail>> =
+        std::collections::HashMap::new();
+    {
         let mut var_stmt = conn
             .prepare(
                 "SELECT id, product_id, name, sku, barcode, cost_price_cents, sale_price_cents, current_stock, min_stock, active
                  FROM product_variants
-                 WHERE product_id = ?1 AND deleted_at IS NULL
-                 ORDER BY name ASC",
+                 WHERE deleted_at IS NULL
+                 ORDER BY product_id ASC, name ASC",
             )
             .map_err(|e| e.to_string())?;
 
-        let variants: Vec<VariantDetail> = var_stmt
-            .query_map(params![id], |r| {
+        let var_iter = var_stmt
+            .query_map([], |r| {
                 Ok(VariantDetail {
                     id: r.get(0)?,
                     product_id: r.get(1)?,
@@ -247,9 +247,23 @@ pub fn list_products(
                     active: r.get::<_, i64>(9)? == 1,
                 })
             })
-            .map_err(|e| e.to_string())?
-            .filter_map(Result::ok)
-            .collect();
+            .map_err(|e| e.to_string())?;
+
+        for v in var_iter.filter_map(Result::ok) {
+            variants_by_product
+                .entry(v.product_id.clone())
+                .or_default()
+                .push(v);
+        }
+    }
+
+    let mut products = Vec::with_capacity(prod_rows.len());
+
+    for p in prod_rows.drain(..) {
+        let (id, category_id, category_name, name, description, sku, barcode, unit_type,
+             cost_price_cents, sale_price_cents, min_stock, current_stock, allow_fractional, active) = p;
+
+        let variants = variants_by_product.remove(&id).unwrap_or_default();
 
         products.push(ProductDetail {
             id,
@@ -1147,4 +1161,260 @@ pub fn update_variant(
     require_licensed_module_write(&db, &app_handle, "products")?;
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     update_variant_in_conn(&mut conn, payload)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CsvImportSummary {
+    pub imported_count: usize,
+    pub skipped_count: usize,
+    pub errors: Vec<String>,
+}
+
+/// Converte string monetária BRL ("10,50" / "10.50" / "R$ 1.234,56" / "1050") para centavos inteiros
+/// sem utilizar aritmética de ponto flutuante.
+pub fn parse_brl_str_to_cents(raw: &str) -> Result<i64, String> {
+    let cleaned = raw
+        .trim()
+        .replace("R$", "")
+        .replace("r$", "")
+        .replace(' ', "");
+    if cleaned.is_empty() {
+        return Ok(0);
+    }
+    if cleaned.starts_with('-') {
+        return Err(format!("Valor monetário negativo não permitido: '{}'", raw));
+    }
+
+    // Detectar separador decimal (',' ou '.')
+    let (int_part, frac_part) = if let Some(pos) = cleaned.rfind(',') {
+        let int_s = cleaned[..pos].replace('.', "");
+        let frac_s = &cleaned[pos + 1..];
+        (int_s, Some(frac_s))
+    } else if let Some(pos) = cleaned.rfind('.') {
+        let after = &cleaned[pos + 1..];
+        if after.len() <= 2 {
+            let int_s = cleaned[..pos].replace('.', "");
+            (int_s, Some(after))
+        } else {
+            (cleaned.replace('.', ""), None)
+        }
+    } else {
+        (cleaned.clone(), None)
+    };
+
+    let reais: i64 = if int_part.is_empty() {
+        0
+    } else {
+        int_part
+            .parse::<i64>()
+            .map_err(|_| format!("Valor monetário inválido: '{}'", raw))?
+    };
+
+    let centavos: i64 = match frac_part {
+        None => 0,
+        Some(f) if f.is_empty() => 0,
+        Some(f) if f.len() == 1 => {
+            f.parse::<i64>()
+                .map_err(|_| format!("Centavos inválidos em '{}'", raw))?
+                * 10
+        }
+        Some(f) => f[..2]
+            .parse::<i64>()
+            .map_err(|_| format!("Centavos inválidos em '{}'", raw))?,
+    };
+
+    reais
+        .checked_mul(100)
+        .and_then(|v| v.checked_add(centavos))
+        .ok_or_else(|| format!("Overflow monetário em '{}'", raw))
+}
+
+/// Importa catálogo de produtos e estoque inicial a partir de CSV (`;` ou `,`).
+/// Colunas esperadas: `name;sku;barcode;unit_type;cost_price;sale_price;initial_stock;min_stock`
+pub fn import_products_csv_in_conn(
+    conn: &mut Connection,
+    csv_content: &str,
+    actor_user_id: &str,
+) -> Result<CsvImportSummary, String> {
+    let lines: Vec<&str> = csv_content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    if lines.is_empty() {
+        return Err("Arquivo CSV vazio.".to_string());
+    }
+
+    let delimiter = if lines[0].contains(';') { ';' } else { ',' };
+    let first_lower = lines[0].to_lowercase();
+    let start_idx = if first_lower.contains("name") || first_lower.contains("nome") || first_lower.contains("produto") {
+        1
+    } else {
+        0
+    };
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    let mut imported_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut errors = Vec::new();
+
+    for (idx, line) in lines.iter().enumerate().skip(start_idx) {
+        let line_num = idx + 1;
+        let cols: Vec<&str> = line.split(delimiter).map(|c| c.trim().trim_matches('"')).collect();
+        if cols.is_empty() || cols[0].is_empty() {
+            skipped_count += 1;
+            continue;
+        }
+
+        let name = cols[0].to_string();
+        let sku = cols.get(1).copied().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let barcode = cols.get(2).copied().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let unit_type = cols
+            .get(3)
+            .copied()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("UN")
+            .to_uppercase();
+
+        let cost_price_cents = match parse_brl_str_to_cents(cols.get(4).copied().unwrap_or("0")) {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(format!("Linha {}: {}", line_num, e));
+                skipped_count += 1;
+                continue;
+            }
+        };
+        let sale_price_cents = match parse_brl_str_to_cents(cols.get(5).copied().unwrap_or("0")) {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(format!("Linha {}: {}", line_num, e));
+                skipped_count += 1;
+                continue;
+            }
+        };
+        let initial_stock: f64 = cols
+            .get(6)
+            .copied()
+            .unwrap_or("0")
+            .replace(',', ".")
+            .parse::<f64>()
+            .unwrap_or(0.0);
+        let min_stock: f64 = cols
+            .get(7)
+            .copied()
+            .unwrap_or("0")
+            .replace(',', ".")
+            .parse::<f64>()
+            .unwrap_or(0.0);
+
+        if !initial_stock.is_finite() || initial_stock < 0.0 || !min_stock.is_finite() || min_stock < 0.0 {
+            errors.push(format!("Linha {}: estoque inválido para '{}'", line_num, name));
+            skipped_count += 1;
+            continue;
+        }
+
+        let product_id = Uuid::new_v4().to_string();
+        let allow_frac = matches!(unit_type.as_str(), "KG" | "G" | "L" | "ML" | "M");
+
+        let insert_res = tx.execute(
+            "INSERT INTO products (
+                id, category_id, name, description, sku, barcode, unit_type,
+                cost_price_cents, sale_price_cents, min_stock, current_stock,
+                allow_fractional, active, created_at, updated_at
+             ) VALUES (?1, NULL, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?11)",
+            params![
+                product_id,
+                name,
+                sku,
+                barcode,
+                unit_type,
+                cost_price_cents,
+                sale_price_cents,
+                min_stock,
+                initial_stock,
+                allow_frac as i64,
+                now
+            ],
+        );
+
+        match insert_res {
+            Ok(_) => {
+                if initial_stock > 0.0 {
+                    let _ = tx.execute(
+                        "INSERT INTO stock_movements (id, product_id, type, quantity, previous_stock, new_stock, reason, user_id, created_at)
+                         VALUES (?1, ?2, 'adjustment_positive', ?3, 0.0, ?3, 'Importação inicial CSV', ?4, ?5)",
+                        params![
+                            Uuid::new_v4().to_string(),
+                            product_id,
+                            initial_stock,
+                            actor_user_id,
+                            now
+                        ],
+                    );
+                }
+
+                let _ = tx.execute(
+                    "INSERT INTO sync_queue (id, entity_name, entity_id, operation, payload_json, attempts, status, created_at)
+                     VALUES (?1, 'products', ?2, 'INSERT', ?3, 0, 'pending', ?4)",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        product_id,
+                        serde_json::json!({
+                            "id": product_id,
+                            "name": name,
+                            "sku": sku,
+                            "barcode": barcode,
+                            "unit_type": unit_type,
+                            "cost_price_cents": cost_price_cents,
+                            "sale_price_cents": sale_price_cents,
+                            "current_stock": initial_stock
+                        })
+                        .to_string(),
+                        now
+                    ],
+                );
+                imported_count += 1;
+            }
+            Err(e) => {
+                errors.push(format!("Linha {} ('{}'): {}", line_num, name, e));
+                skipped_count += 1;
+            }
+        }
+    }
+
+    let _ = tx.execute(
+        "INSERT INTO audit_logs (id, user_id, action, entity_name, entity_id, details_json, ip_or_terminal, created_at)
+         VALUES (?1, ?2, 'IMPORT_PRODUCTS_CSV', 'products', 'batch', ?3, 'local', ?4)",
+        params![
+            Uuid::new_v4().to_string(),
+            actor_user_id,
+            serde_json::json!({ "imported": imported_count, "skipped": skipped_count }).to_string(),
+            now
+        ],
+    );
+
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(CsvImportSummary {
+        imported_count,
+        skipped_count,
+        errors,
+    })
+}
+
+#[tauri::command]
+pub fn import_products_csv(
+    db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
+    csv_content: String,
+) -> Result<CsvImportSummary, String> {
+    let actor = session.require_permission("inventory.adjust")?;
+    require_licensed_module_write(&db, &app_handle, "products")?;
+    let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
+    import_products_csv_in_conn(&mut conn, &csv_content, &actor.id)
 }

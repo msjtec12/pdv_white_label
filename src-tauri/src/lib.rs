@@ -3,9 +3,11 @@ pub mod commands;
 pub mod db;
 pub mod domain;
 pub mod hardware;
+pub mod security;
 pub mod white_label;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use tauri::Manager;
 
 pub fn run() {
@@ -18,12 +20,21 @@ pub fn run() {
                 .unwrap_or_else(|_| PathBuf::from("./data"));
             
             let db_path = app_data_dir.join("pdv_core.db");
+            let backup_dir = app_data_dir.join("backups");
             
-            let db_manager = db::DatabaseManager::new(db_path)
+            let db_manager = db::DatabaseManager::new(db_path.clone())
                 .expect("Falha crítica ao inicializar banco de dados SQLite e migrações");
+
+            let sync_worker_state = Arc::new(commands::sync::SyncWorkerState::new());
+            commands::sync::spawn_background_sync_worker(
+                db_path,
+                backup_dir,
+                Arc::clone(&sync_worker_state),
+            );
 
             app.manage(db_manager);
             app.manage(auth::session::SessionManager::new());
+            app.manage(sync_worker_state);
 
             Ok(())
         })
@@ -57,6 +68,7 @@ pub fn run() {
             commands::products::delete_variant,
             commands::products::record_stock_movement,
             commands::products::list_stock_movements,
+            commands::products::import_products_csv,
             // Comandos de Caixa e Sessões (Fase 3)
             commands::pos_session::get_current_pos_session,
             commands::pos_session::open_pos_session,
@@ -114,6 +126,8 @@ pub fn run() {
             commands::backup::list_backups,
             commands::backup::verify_backup_integrity,
             commands::backup::validate_and_restore_backup,
+            commands::backup::get_backup_settings,
+            commands::backup::save_backup_settings,
             // Comandos de Sincronização Offline-First e Multi-Caixa (Fase 5 / Homologação)
             commands::sync::get_sync_settings,
             commands::sync::save_sync_settings,

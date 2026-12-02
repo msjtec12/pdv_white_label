@@ -1,16 +1,196 @@
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::State;
 use uuid::Uuid;
 
 use crate::auth::session::SessionManager;
+use crate::commands::backup::maybe_run_auto_backup_in_conn;
 use crate::commands::license::require_licensed_module_write;
 use crate::db::DatabaseManager;
+use crate::security::dpapi::{is_protected_secret, protect_secret, unprotect_secret};
 
 const MAX_SYNC_ATTEMPTS: i64 = 5;
 const SYNC_BATCH_LIMIT: i64 = 50;
+const BASE_BACKOFF_SECS: u64 = 15;
+const MAX_BACKOFF_SECS: u64 = 300;
+
+/// Calcula intervalo de backoff exponencial com jitter limitado (±20%) para evitar thundering herd.
+pub fn compute_backoff_seconds(consecutive_failures: u32, jitter_seed: u64) -> u64 {
+    let shift = consecutive_failures.saturating_sub(1).min(5);
+    let base = (BASE_BACKOFF_SECS.saturating_mul(1u64 << shift)).min(MAX_BACKOFF_SECS);
+    let max_jitter = (base / 5).max(1); // +/- 20%
+    let span = max_jitter * 2 + 1;
+    let offset = (jitter_seed % span) as i64 - (max_jitter as i64);
+    let result = (base as i64 + offset).max(5);
+    result as u64
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SyncWorkerTelemetry {
+    pub worker_active: bool,
+    pub consecutive_failures: u32,
+    pub next_retry_at: Option<String>,
+    pub last_attempt_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+/// Estado compartilhado de controle de concorrência e telemetria do worker de sincronização.
+#[derive(Debug, Default)]
+pub struct SyncWorkerState {
+    in_progress: AtomicBool,
+    telemetry: Mutex<SyncWorkerTelemetry>,
+}
+
+/// Guard RAII que garante liberação automática do lock de sincronização mesmo em erro.
+pub struct SyncOperationGuard<'a> {
+    state: &'a SyncWorkerState,
+}
+
+impl<'a> Drop for SyncOperationGuard<'a> {
+    fn drop(&mut self) {
+        self.state.in_progress.store(false, Ordering::SeqCst);
+    }
+}
+
+impl SyncWorkerState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn try_acquire(&self) -> Result<SyncOperationGuard<'_>, String> {
+        if self
+            .in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            Ok(SyncOperationGuard { state: self })
+        } else {
+            Err("Já existe uma sincronização em andamento. Aguarde a conclusão do ciclo atual.".to_string())
+        }
+    }
+
+    pub fn is_syncing(&self) -> bool {
+        self.in_progress.load(Ordering::SeqCst)
+    }
+
+    pub fn mark_worker_active(&self) {
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.worker_active = true;
+        }
+    }
+
+    pub fn record_success(&self) {
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.consecutive_failures = 0;
+            t.next_retry_at = None;
+            t.last_error = None;
+            t.last_attempt_at = Some(chrono::Utc::now().to_rfc3339());
+        }
+    }
+
+    pub fn record_failure(&self, err_msg: String) -> u64 {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(17);
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.consecutive_failures = t.consecutive_failures.saturating_add(1);
+            let wait_secs = compute_backoff_seconds(t.consecutive_failures, seed);
+            let next = chrono::Utc::now() + chrono::Duration::seconds(wait_secs as i64);
+            t.next_retry_at = Some(next.to_rfc3339());
+            t.last_attempt_at = Some(chrono::Utc::now().to_rfc3339());
+            t.last_error = Some(err_msg);
+            wait_secs
+        } else {
+            BASE_BACKOFF_SECS
+        }
+    }
+
+    pub fn snapshot(&self) -> SyncWorkerTelemetry {
+        self.telemetry
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Inicia o worker de sincronização em segundo plano com conexão SQLite independente (WAL + busy_timeout),
+/// backoff exponencial, jitter e verificação periódica de backup automático.
+pub fn spawn_background_sync_worker(
+    db_path: PathBuf,
+    backup_dir: PathBuf,
+    worker_state: Arc<SyncWorkerState>,
+) {
+    worker_state.mark_worker_active();
+
+    std::thread::Builder::new()
+        .name("konnexy-sync-worker".to_string())
+        .spawn(move || {
+            let mut next_allowed_at = std::time::Instant::now() + Duration::from_secs(10);
+
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+
+                if std::time::Instant::now() < next_allowed_at {
+                    continue;
+                }
+
+                // Abrir conexão dedicada com busy_timeout para nunca travar o PDV
+                let mut conn = match Connection::open(&db_path) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        next_allowed_at = std::time::Instant::now() + Duration::from_secs(30);
+                        continue;
+                    }
+                };
+                let _ = conn.busy_timeout(Duration::from_secs(5));
+
+                // 1. Verificar agendamento de backup automático (sem bloquear UI)
+                let _ = maybe_run_auto_backup_in_conn(&conn, &backup_dir);
+
+                // 2. Verificar se sincronização remota está habilitada e configurada
+                let cfg = load_stored_sync_config(&conn);
+                if !cfg.enabled || cfg.api_url.trim().is_empty() || cfg.sync_token.trim().is_empty() {
+                    next_allowed_at = std::time::Instant::now() + Duration::from_secs(20);
+                    continue;
+                }
+
+                // 3. Garantir exclusividade de concorrência contra acionamentos manuais
+                let _guard = match worker_state.try_acquire() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        next_allowed_at = std::time::Instant::now() + Duration::from_secs(10);
+                        continue;
+                    }
+                };
+
+                let push_res = process_sync_queue_in_conn(&conn, None, None);
+                let pull_res = if cfg.multi_terminal_enabled {
+                    pull_remote_sync_events_in_conn(&mut conn, None, None).map(|_| ())
+                } else {
+                    Ok(())
+                };
+
+                match (push_res, pull_res) {
+                    (Ok(_), Ok(_)) => {
+                        worker_state.record_success();
+                        next_allowed_at = std::time::Instant::now() + Duration::from_secs(30);
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        let backoff_secs = worker_state.record_failure(e);
+                        next_allowed_at =
+                            std::time::Instant::now() + Duration::from_secs(backoff_secs);
+                    }
+                }
+            }
+        })
+        .ok();
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SyncQueueItem {
@@ -31,6 +211,7 @@ pub struct SyncSettingsView {
     pub api_url: String,
     pub installation_id: String,
     pub has_token: bool,
+    pub token_protected_dpapi: bool,
     pub enabled: bool,
     pub multi_terminal_enabled: bool,
     pub last_pull_cursor: String,
@@ -69,6 +250,12 @@ pub struct SyncStatusOverview {
     pub last_pull_cursor: String,
     pub is_online: bool,
     pub is_configured: bool,
+    pub is_syncing: bool,
+    pub worker_active: bool,
+    pub consecutive_failures: u32,
+    pub next_retry_at: Option<String>,
+    pub last_error: Option<String>,
+    pub token_protected_dpapi: bool,
     pub multi_terminal_enabled: bool,
     pub api_url: String,
     pub recent_items: Vec<SyncQueueItem>,
@@ -106,6 +293,7 @@ struct StoredSyncConfig {
     api_url: String,
     installation_id: String,
     sync_token: String,
+    token_protected_dpapi: bool,
     enabled: bool,
     multi_terminal_enabled: bool,
     last_pull_cursor: String,
@@ -119,10 +307,14 @@ fn load_stored_sync_config(conn: &Connection) -> StoredSyncConfig {
          FROM sync_settings WHERE id = 1",
         [],
         |r| {
+            let raw_token: String = r.get(2)?;
+            let protected = is_protected_secret(&raw_token);
+            let plain_token = unprotect_secret(&raw_token).unwrap_or_default();
             Ok(StoredSyncConfig {
                 api_url: r.get(0)?,
                 installation_id: r.get(1)?,
-                sync_token: r.get(2)?,
+                sync_token: plain_token,
+                token_protected_dpapi: protected,
                 enabled: r.get::<_, i64>(3)? != 0,
                 multi_terminal_enabled: r.get::<_, i64>(4)? != 0,
                 last_pull_cursor: r.get(5)?,
@@ -134,6 +326,7 @@ fn load_stored_sync_config(conn: &Connection) -> StoredSyncConfig {
         api_url: String::new(),
         installation_id: String::new(),
         sync_token: String::new(),
+        token_protected_dpapi: false,
         enabled: false,
         multi_terminal_enabled: false,
         last_pull_cursor: String::new(),
@@ -488,19 +681,31 @@ pub fn pull_remote_sync_events_in_conn(
                             );
                         }
                     } else {
-                        // Em UPDATE, atualizamos catálogo/preço preservando o estoque local (ajustado por deltas)
-                        let res = tx.execute(
-                            "UPDATE products
-                             SET name = ?1, sku = ?2, barcode = ?3, unit_type = ?4,
-                                 cost_price_cents = ?5, sale_price_cents = ?6, min_stock = ?7,
-                                 allow_fractional = ?8, active = ?9, updated_at = ?10
-                             WHERE id = ?11",
-                            params![
-                                name, sku, barcode, unit_type, cost_cents, sale_cents,
-                                min_stock, allow_frac, active, now, entity_id
-                            ],
-                        );
-                        if let Err(err) = res {
+                        // Proteção contra sobrescrita silenciosa de preço/custo financeiro:
+                        // se o produto foi editado localmente MAIS RECENTEMENTE que o evento remoto e o preço diverge,
+                        // registrar conflito explícito em vez de sobrescrever silenciosamente!
+                        let remote_created = ev
+                            .payload
+                            .get("created_at")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let local_row: Option<(i64, i64, String)> = tx
+                            .query_row(
+                                "SELECT cost_price_cents, sale_price_cents, updated_at FROM products WHERE id = ?1",
+                                params![entity_id],
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                            )
+                            .ok();
+
+                        let has_price_conflict = if let Some((l_cost, l_sale, l_updated)) = local_row {
+                            !remote_created.is_empty()
+                                && l_updated.as_str() > remote_created
+                                && (l_cost != cost_cents || l_sale != sale_cents)
+                        } else {
+                            false
+                        };
+
+                        if has_price_conflict {
                             conflicts_count += 1;
                             let _ = tx.execute(
                                 "INSERT INTO sync_conflicts (id, event_id, entity_name, entity_id, conflict_reason, remote_payload_json, resolved, created_at)
@@ -509,11 +714,39 @@ pub fn pull_remote_sync_events_in_conn(
                                     Uuid::new_v4().to_string(),
                                     ev.event_id,
                                     entity_id,
-                                    format!("Conflito ao atualizar produto remoto: {}", err),
+                                    "Conflito financeiro de preço: alteração local é mais recente que o evento remoto. Sobrescrita silenciosa bloqueada para revisão.",
                                     ev.payload.to_string(),
                                     now
                                 ],
                             );
+                        } else {
+                            // Em UPDATE sem conflito, atualizamos catálogo/preço preservando o estoque local (ajustado por deltas)
+                            let res = tx.execute(
+                                "UPDATE products
+                                 SET name = ?1, sku = ?2, barcode = ?3, unit_type = ?4,
+                                     cost_price_cents = ?5, sale_price_cents = ?6, min_stock = ?7,
+                                     allow_fractional = ?8, active = ?9, updated_at = ?10
+                                 WHERE id = ?11",
+                                params![
+                                    name, sku, barcode, unit_type, cost_cents, sale_cents,
+                                    min_stock, allow_frac, active, now, entity_id
+                                ],
+                            );
+                            if let Err(err) = res {
+                                conflicts_count += 1;
+                                let _ = tx.execute(
+                                    "INSERT INTO sync_conflicts (id, event_id, entity_name, entity_id, conflict_reason, remote_payload_json, resolved, created_at)
+                                     VALUES (?1, ?2, 'products', ?3, ?4, ?5, 0, ?6)",
+                                    params![
+                                        Uuid::new_v4().to_string(),
+                                        ev.event_id,
+                                        entity_id,
+                                        format!("Conflito ao atualizar produto remoto: {}", err),
+                                        ev.payload.to_string(),
+                                        now
+                                    ],
+                                );
+                            }
                         }
                     }
                 }
@@ -548,8 +781,36 @@ pub fn pull_remote_sync_events_in_conn(
                 );
             }
             ("sales", "INSERT") => {
-                // Baixa de estoque por delta proveniente de venda em outro terminal
-                if let Some(items) = data.get("items").and_then(|v| v.as_array()) {
+                // Proteção contra conflito financeiro de venda duplicada com valor divergente
+                let remote_total = data.get("total_cents").and_then(|v| v.as_i64());
+                let local_sale: Option<(i64, String)> = tx
+                    .query_row(
+                        "SELECT total_cents, status FROM sales WHERE id = ?1",
+                        params![entity_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+
+                if let Some((local_total, local_status)) = local_sale {
+                    if remote_total.map(|rt| rt != local_total).unwrap_or(false) || local_status != "completed" {
+                        conflicts_count += 1;
+                        let _ = tx.execute(
+                            "INSERT INTO sync_conflicts (id, event_id, entity_name, entity_id, conflict_reason, remote_payload_json, resolved, created_at)
+                             VALUES (?1, ?2, 'sales', ?3, ?4, ?5, 0, ?6)",
+                            params![
+                                Uuid::new_v4().to_string(),
+                                ev.event_id,
+                                entity_id,
+                                format!(
+                                    "Conflito financeiro de venda: registro local (total={}c, status={}) diverge do evento remoto (total={:?}c). Sobrescrita silenciosa bloqueada.",
+                                    local_total, local_status, remote_total
+                                ),
+                                ev.payload.to_string(),
+                                now
+                            ],
+                        );
+                    }
+                } else if let Some(items) = data.get("items").and_then(|v| v.as_array()) {
                     let sale_num = data.get("sale_number").and_then(|v| v.as_i64()).unwrap_or(0);
                     for it in items {
                         let pid = it.get("product_id").and_then(|v| v.as_str()).unwrap_or("");
@@ -730,6 +991,7 @@ pub fn get_sync_settings(
         api_url: stored.api_url,
         installation_id: stored.installation_id,
         has_token: !stored.sync_token.trim().is_empty(),
+        token_protected_dpapi: stored.token_protected_dpapi,
         enabled: stored.enabled,
         multi_terminal_enabled: stored.multi_terminal_enabled,
         last_pull_cursor: stored.last_pull_cursor,
@@ -755,10 +1017,12 @@ pub fn save_sync_settings(
 
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     let existing = load_stored_sync_config(&conn);
-    let final_token = match sync_token {
+    let plain_token = match sync_token {
         Some(t) if !t.trim().is_empty() => t.trim().to_string(),
         _ => existing.sync_token,
     };
+    let protected_token = protect_secret(&plain_token)?;
+    let token_protected_dpapi = is_protected_secret(&protected_token);
     let final_multi = multi_terminal_enabled.unwrap_or(existing.multi_terminal_enabled);
 
     let now = chrono::Utc::now().to_rfc3339();
@@ -775,7 +1039,7 @@ pub fn save_sync_settings(
         params![
             clean_url,
             installation_id.trim(),
-            final_token,
+            protected_token,
             if enabled { 1 } else { 0 },
             if final_multi { 1 } else { 0 },
             existing.last_pull_cursor,
@@ -794,7 +1058,8 @@ pub fn save_sync_settings(
             serde_json::json!({
                 "api_url": clean_url,
                 "enabled": enabled,
-                "multi_terminal_enabled": final_multi
+                "multi_terminal_enabled": final_multi,
+                "dpapi_protected": token_protected_dpapi
             })
             .to_string(),
             now
@@ -804,7 +1069,8 @@ pub fn save_sync_settings(
     Ok(SyncSettingsView {
         api_url: clean_url,
         installation_id: installation_id.trim().to_string(),
-        has_token: !final_token.is_empty(),
+        has_token: !plain_token.is_empty(),
+        token_protected_dpapi,
         enabled,
         multi_terminal_enabled: final_multi,
         last_pull_cursor: existing.last_pull_cursor,
@@ -816,6 +1082,7 @@ pub fn save_sync_settings(
 pub fn get_sync_status(
     db: State<'_, DatabaseManager>,
     session: State<'_, SessionManager>,
+    worker: State<'_, Arc<SyncWorkerState>>,
 ) -> Result<SyncStatusOverview, String> {
     session.require_authenticated()?;
     let (pending, completed, failed, conflicts, last_sync, recent_items, stored) = {
@@ -884,6 +1151,7 @@ pub fn get_sync_status(
     } else {
         false
     };
+    let telemetry = worker.snapshot();
 
     Ok(SyncStatusOverview {
         pending_count: pending,
@@ -894,6 +1162,12 @@ pub fn get_sync_status(
         last_pull_cursor: stored.last_pull_cursor,
         is_online,
         is_configured,
+        is_syncing: worker.is_syncing(),
+        worker_active: telemetry.worker_active,
+        consecutive_failures: telemetry.consecutive_failures,
+        next_retry_at: telemetry.next_retry_at,
+        last_error: telemetry.last_error,
+        token_protected_dpapi: stored.token_protected_dpapi,
         multi_terminal_enabled: stored.multi_terminal_enabled,
         api_url: stored.api_url,
         recent_items,
@@ -935,26 +1209,48 @@ pub fn enqueue_sync_item(
 pub fn process_sync_queue(
     db: State<'_, DatabaseManager>,
     session: State<'_, SessionManager>,
+    worker: State<'_, Arc<SyncWorkerState>>,
     remote_url: Option<String>,
     token: Option<String>,
 ) -> Result<i64, String> {
     session.require_authenticated()?;
+    let _guard = worker.try_acquire()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
-    process_sync_queue_in_conn(&conn, remote_url, token)
+    match process_sync_queue_in_conn(&conn, remote_url, token) {
+        Ok(n) => {
+            worker.record_success();
+            Ok(n)
+        }
+        Err(e) => {
+            worker.record_failure(e.clone());
+            Err(e)
+        }
+    }
 }
 
 #[tauri::command]
 pub fn pull_remote_sync_events(
     db: State<'_, DatabaseManager>,
     session: State<'_, SessionManager>,
+    worker: State<'_, Arc<SyncWorkerState>>,
     app_handle: tauri::AppHandle,
     remote_url: Option<String>,
     token: Option<String>,
 ) -> Result<PullSyncResult, String> {
     session.require_authenticated()?;
     require_licensed_module_write(&db, &app_handle, "sync")?;
+    let _guard = worker.try_acquire()?;
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
-    pull_remote_sync_events_in_conn(&mut conn, remote_url, token)
+    match pull_remote_sync_events_in_conn(&mut conn, remote_url, token) {
+        Ok(res) => {
+            worker.record_success();
+            Ok(res)
+        }
+        Err(e) => {
+            worker.record_failure(e.clone());
+            Err(e)
+        }
+    }
 }
 
 #[tauri::command]

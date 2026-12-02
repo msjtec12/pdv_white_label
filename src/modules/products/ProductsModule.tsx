@@ -11,7 +11,8 @@ import {
   Check,
   Trash2,
   Pencil,
-  AlertTriangle
+  AlertTriangle,
+  Upload
 } from "lucide-react";
 import { Card } from "../../design-system/components/Card";
 import { Button } from "../../design-system/components/Button";
@@ -29,7 +30,9 @@ import {
   createVariantIpc, 
   updateVariantIpc,
   deleteVariantIpc,
-  listCategoriesIpc 
+  listCategoriesIpc,
+  importProductsCsvIpc,
+  CsvImportSummary
 } from "../../services/products";
 
 function centsToInputValue(cents?: number | null): string {
@@ -79,6 +82,47 @@ export const ProductsModule: React.FC = () => {
     id: string;
     name: string;
   } | null>(null);
+
+  // Modal Importação CSV (P1)
+  const [showCsvModal, setShowCsvModal] = useState(false);
+  const [csvText, setCsvText] = useState(
+    "nome;sku;codigo_barras;unidade;custo;venda;estoque_inicial;estoque_minimo\n"
+  );
+  const [csvResult, setCsvResult] = useState<CsvImportSummary | null>(null);
+  const [isImportingCsv, setIsImportingCsv] = useState(false);
+
+  const handleCsvFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        setCsvText(reader.result);
+      }
+    };
+    reader.readAsText(file, "UTF-8");
+  };
+
+  const handleImportCsvSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!csvText.trim()) return;
+    setIsImportingCsv(true);
+    setErrorMsg(null);
+    setCsvResult(null);
+    try {
+      const summary = await importProductsCsvIpc(csvText);
+      setCsvResult(summary);
+      setFeedback(
+        `Importação CSV concluída: ${summary.imported_count} produto(s) importado(s)` +
+          (summary.skipped_count > 0 ? `, ${summary.skipped_count} ignorado(s).` : ".")
+      );
+      await loadAll();
+    } catch (err: unknown) {
+      setErrorMsg(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao importar CSV");
+    } finally {
+      setIsImportingCsv(false);
+    }
+  };
 
   const loadAll = async () => {
     try {
@@ -300,9 +344,23 @@ export const ProductsModule: React.FC = () => {
             Cadastro de itens simples, variantes de atributos, códigos EAN/SKU e produtos por peso para balança.
           </p>
         </div>
-        <Button onClick={openCreateProductModal} className="gap-2">
-          <Plus className="w-4 h-4" /> Novo Produto
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => {
+              setCsvResult(null);
+              setErrorMsg(null);
+              setShowCsvModal(true);
+            }}
+            className="gap-2"
+          >
+            <Upload className="w-4 h-4" /> Importar CSV
+          </Button>
+          <Button onClick={openCreateProductModal} className="gap-2">
+            <Plus className="w-4 h-4" /> Novo Produto
+          </Button>
+        </div>
       </div>
 
       {feedback && (
@@ -706,6 +764,79 @@ export const ProductsModule: React.FC = () => {
                 </Button>
                 <Button type="submit" isLoading={isSaving}>
                   {editingVariant ? "Salvar Alterações" : "Adicionar Variante"}
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Importação CSV de Produtos e Estoque Inicial (P1) */}
+      {showCsvModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl max-w-2xl w-full p-6 flex flex-col gap-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="font-bold text-lg text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                  <Upload className="w-5 h-5 text-[var(--primary)]" />
+                  Importação CSV de Produtos & Estoque Inicial
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Formato: <code className="font-mono">nome;sku;codigo_barras;unidade;custo;venda;estoque_inicial;estoque_minimo</code>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCsvModal(false)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleImportCsvSubmit} className="flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <label className="font-semibold text-slate-600 dark:text-slate-300">
+                  Carregar arquivo .csv ou colar abaixo:
+                </label>
+                <input
+                  type="file"
+                  accept=".csv,text/csv"
+                  onChange={handleCsvFileUpload}
+                  className="text-xs text-slate-500"
+                />
+              </div>
+
+              <textarea
+                rows={8}
+                value={csvText}
+                onChange={(e) => setCsvText(e.target.value)}
+                placeholder={"nome;sku;codigo_barras;unidade;custo;venda;estoque_inicial;estoque_minimo\nCafé Torrado 500g;CAF-500;7891000100103;UN;12,50;24,90;30;5"}
+                className="w-full p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-mono text-xs text-slate-800 dark:text-slate-200"
+              />
+
+              {csvResult && (
+                <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs flex flex-col gap-1">
+                  <div>
+                    <strong className="text-emerald-600">{csvResult.imported_count} importado(s)</strong> •{" "}
+                    <strong className="text-amber-600">{csvResult.skipped_count} ignorado(s)</strong>
+                  </div>
+                  {csvResult.errors.length > 0 && (
+                    <ul className="list-disc pl-4 text-rose-500 max-h-24 overflow-y-auto">
+                      {csvResult.errors.map((err, i) => (
+                        <li key={i}>{err}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <Button type="button" variant="outline" onClick={() => setShowCsvModal(false)}>
+                  Fechar
+                </Button>
+                <Button type="submit" isLoading={isImportingCsv}>
+                  Importar Catálogo CSV
                 </Button>
               </div>
             </form>
