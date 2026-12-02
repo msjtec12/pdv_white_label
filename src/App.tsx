@@ -20,10 +20,24 @@ import { SettingsModule } from "./modules/settings/SettingsModule";
 import { AuditModule } from "./modules/audit/AuditModule";
 import { LoginView } from "./modules/auth/LoginView";
 import { LockScreen } from "./modules/auth/LockScreen";
+import { FirstAccessWizard } from "./modules/onboarding/FirstAccessWizard";
 
 export function AppContent() {
-  const { isAuthenticated, isLocked } = useAuth();
+  const { isAuthenticated, isLocked, isLoadingAuth, setupStatus } = useAuth();
   const [currentTab, setCurrentTab] = useState<NavItemKey>("dashboard");
+
+  if (isLoadingAuth) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center text-slate-300 text-sm">
+        Inicializando ambiente seguro do Konnexy PDV...
+      </div>
+    );
+  }
+
+  // Instalações comerciais novas exigem o Assistente de Primeiro Acesso antes do login
+  if (setupStatus?.requires_initial_setup) {
+    return <FirstAccessWizard />;
+  }
 
   // Se o usuário não estiver autenticado, exibe a tela de login
   if (!isAuthenticated) {

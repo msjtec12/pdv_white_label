@@ -8,6 +8,7 @@ use std::time::Duration;
 use tauri::State;
 use uuid::Uuid;
 
+use crate::auth::session::SessionManager;
 use crate::db::{migrations, DatabaseManager};
 
 const REQUIRED_TABLES: &[&str] = &[
@@ -255,10 +256,13 @@ pub fn restore_backup_into_conn(
 #[tauri::command]
 pub fn create_backup(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     app_handle: tauri::AppHandle,
     custom_destination: Option<String>,
 ) -> Result<BackupMetadata, String> {
     use tauri::Manager;
+    // Backup e exportação histórica NUNCA são bloqueados por status de licença
+    session.require_authenticated()?;
 
     let app_dir = app_handle
         .path()
@@ -275,13 +279,21 @@ pub fn create_backup(
 }
 
 #[tauri::command]
-pub fn verify_backup_integrity(backup_file_path: String) -> Result<BackupVerificationReport, String> {
+pub fn verify_backup_integrity(
+    session: State<'_, SessionManager>,
+    backup_file_path: String,
+) -> Result<BackupVerificationReport, String> {
+    session.require_authenticated()?;
     verify_backup_file(&PathBuf::from(backup_file_path))
 }
 
 #[tauri::command]
-pub fn list_backups(app_handle: tauri::AppHandle) -> Result<Vec<BackupMetadata>, String> {
+pub fn list_backups(
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
+) -> Result<Vec<BackupMetadata>, String> {
     use tauri::Manager;
+    session.require_authenticated()?;
 
     let app_dir = app_handle
         .path()
@@ -336,10 +348,13 @@ pub fn list_backups(app_handle: tauri::AppHandle) -> Result<Vec<BackupMetadata>,
 #[tauri::command]
 pub fn validate_and_restore_backup(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     app_handle: tauri::AppHandle,
     backup_file_path: String,
 ) -> Result<bool, String> {
     use tauri::Manager;
+    // Restauração exige permissão administrativa, mas nunca é bloqueada por licença
+    session.require_permission("settings.manage")?;
 
     let app_dir = app_handle
         .path()

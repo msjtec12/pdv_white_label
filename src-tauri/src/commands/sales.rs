@@ -2,6 +2,8 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
+use crate::auth::session::SessionManager;
+use crate::commands::license::require_licensed_module_write;
 use crate::db::DatabaseManager;
 
 const VALID_PAYMENT_METHODS: &[&str] = &[
@@ -585,16 +587,28 @@ pub fn cancel_sale_in_conn(
     let now = chrono::Utc::now().to_rfc3339();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
 
-    // Validar usuário autorizador
-    let user_active: i64 = tx
+    // Validar usuário autorizador ativo e com permissão RBAC para cancelamento de venda
+    let (user_active, user_role): (i64, String) = tx
         .query_row(
-            "SELECT active FROM users WHERE id = ?1 AND deleted_at IS NULL",
+            "SELECT active, role FROM users WHERE id = ?1 AND deleted_at IS NULL",
             params![payload.canceled_by_user_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|_| "Usuário autorizador não encontrado.".to_string())?;
     if user_active == 0 {
         return Err("Usuário autorizador está inativo.".to_string());
+    }
+    if user_role != "admin" && user_role != "manager" {
+        let has_perm: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM permissions WHERE user_id = ?1 AND permission_key = 'pos.cancel_sale' AND granted = 1",
+                params![payload.canceled_by_user_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_perm == 0 {
+            return Err("Usuário autorizador não possui permissão 'pos.cancel_sale'.".to_string());
+        }
     }
 
     // 1. Verificar status da venda
@@ -754,8 +768,26 @@ pub fn cancel_sale_in_conn(
 #[tauri::command]
 pub fn create_sale(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: CreateSalePayload,
 ) -> Result<SaleDetail, String> {
+    let actor = session.require_actor_matches_or_manager(&payload.cashier_id)?;
+    require_licensed_module_write(&db, &app_handle, "pos")?;
+
+    let has_any_discount = payload.discount_cents > 0
+        || payload.items.iter().any(|i| i.discount_cents > 0);
+    if has_any_discount
+        && actor.role != "admin"
+        && actor.role != "manager"
+        && !actor.permissions.iter().any(|p| p == "pos.apply_discount")
+    {
+        return Err(
+            "Acesso negado: operador não possui permissão 'pos.apply_discount' para aplicar descontos."
+                .to_string(),
+        );
+    }
+
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     create_sale_in_conn(&mut conn, payload)
 }
@@ -763,8 +795,12 @@ pub fn create_sale(
 #[tauri::command]
 pub fn cancel_sale(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: CancelSalePayload,
 ) -> Result<bool, String> {
+    session.require_authenticated()?;
+    require_licensed_module_write(&db, &app_handle, "pos")?;
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     cancel_sale_in_conn(&mut conn, payload)
 }
@@ -772,8 +808,12 @@ pub fn cancel_sale(
 #[tauri::command]
 pub fn suspend_sale(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: SuspendSalePayload,
 ) -> Result<String, String> {
+    session.require_actor_matches_or_manager(&payload.cashier_id)?;
+    require_licensed_module_write(&db, &app_handle, "pos")?;
     if payload.items.is_empty() {
         return Err("Não há itens para suspender na venda.".to_string());
     }
@@ -845,8 +885,10 @@ pub fn suspend_sale(
 #[tauri::command]
 pub fn list_suspended_sales(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     session_id: String,
 ) -> Result<Vec<SuspendedSaleRecord>, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let mut stmt = conn
@@ -920,8 +962,12 @@ pub fn list_suspended_sales(
 #[tauri::command]
 pub fn resume_suspended_sale(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     sale_id: String,
 ) -> Result<SuspendedSaleRecord, String> {
+    session.require_authenticated()?;
+    require_licensed_module_write(&db, &app_handle, "pos")?;
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
 
@@ -992,8 +1038,11 @@ pub fn resume_suspended_sale(
 #[tauri::command]
 pub fn list_recent_sales(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     limit: i64,
 ) -> Result<Vec<SaleDetail>, String> {
+    session.require_authenticated()?;
+    let safe_limit = limit.clamp(1, 500);
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let mut stmt = conn
@@ -1009,7 +1058,7 @@ pub fn list_recent_sales(
         .map_err(|e| e.to_string())?;
 
     let rows = stmt
-        .query_map(params![limit], |r| {
+        .query_map(params![safe_limit], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,

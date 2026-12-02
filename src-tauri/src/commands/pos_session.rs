@@ -2,6 +2,8 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
+use crate::auth::session::SessionManager;
+use crate::commands::license::require_licensed_module_write;
 use crate::db::DatabaseManager;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,8 +81,10 @@ pub struct ClosedSessionReport {
 #[tauri::command]
 pub fn get_current_pos_session(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     terminal_id: String,
 ) -> Result<Option<PosSessionDetail>, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let mut stmt = conn
@@ -197,8 +201,18 @@ pub fn get_current_pos_session(
 #[tauri::command]
 pub fn open_pos_session(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: OpenSessionPayload,
 ) -> Result<PosSessionDetail, String> {
+    session.require_actor_matches_or_manager(&payload.user_id)?;
+    require_licensed_module_write(&db, &app_handle, "pos")?;
+    if payload.initial_cash_cents < 0 {
+        return Err("O fundo de troco inicial não pode ser negativo.".to_string());
+    }
+    if payload.terminal_id.trim().is_empty() {
+        return Err("Identificador do terminal é obrigatório.".to_string());
+    }
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     // Verificar se já existe uma sessão aberta neste terminal
@@ -278,10 +292,23 @@ pub fn open_pos_session(
 #[tauri::command]
 pub fn record_cash_movement(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: CashMovementPayload,
 ) -> Result<CashMovementRecord, String> {
+    session.require_actor_matches_or_manager(&payload.user_id)?;
+    let req_perm = match payload.movement_type.as_str() {
+        "supply" => "pos.supply_cash",
+        "bleed" => "pos.bleed_cash",
+        _ => return Err("Tipo de movimentação de caixa inválido (use 'supply' ou 'bleed').".to_string()),
+    };
+    session.require_permission(req_perm)?;
+    require_licensed_module_write(&db, &app_handle, "pos")?;
     if payload.amount_cents <= 0 {
         return Err("O valor da movimentação deve ser maior que zero.".to_string());
+    }
+    if payload.reason.trim().len() < 2 {
+        return Err("Informe um motivo válido para a movimentação de caixa.".to_string());
     }
 
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
@@ -359,8 +386,14 @@ pub fn record_cash_movement(
 #[tauri::command]
 pub fn close_pos_session(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     payload: CloseSessionPayload,
 ) -> Result<ClosedSessionReport, String> {
+    // Fechar um caixa já aberto é sempre permitido (mesmo se a licença expirar durante o turno)
+    session.require_actor_matches_or_manager(&payload.user_id)?;
+    if payload.final_cash_counted_cents < 0 {
+        return Err("O valor contado no fechamento não pode ser negativo.".to_string());
+    }
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     let now = chrono::Utc::now().to_rfc3339();
 

@@ -5,6 +5,8 @@ use std::time::Duration;
 use tauri::State;
 use uuid::Uuid;
 
+use crate::auth::session::SessionManager;
+use crate::commands::license::require_licensed_module_write;
 use crate::db::DatabaseManager;
 
 const MAX_SYNC_ATTEMPTS: i64 = 5;
@@ -717,7 +719,11 @@ pub fn pull_remote_sync_events_in_conn(
 }
 
 #[tauri::command]
-pub fn get_sync_settings(db: State<'_, DatabaseManager>) -> Result<SyncSettingsView, String> {
+pub fn get_sync_settings(
+    db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+) -> Result<SyncSettingsView, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     let stored = load_stored_sync_config(&conn);
     Ok(SyncSettingsView {
@@ -734,12 +740,14 @@ pub fn get_sync_settings(db: State<'_, DatabaseManager>) -> Result<SyncSettingsV
 #[tauri::command]
 pub fn save_sync_settings(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     api_url: String,
     installation_id: String,
     sync_token: Option<String>,
     enabled: bool,
     multi_terminal_enabled: Option<bool>,
 ) -> Result<SyncSettingsView, String> {
+    let actor = session.require_permission("settings.manage")?;
     let clean_url = api_url.trim().trim_end_matches('/').to_string();
     if !clean_url.is_empty() && !(clean_url.starts_with("https://") || clean_url.starts_with("http://")) {
         return Err("A URL da API deve iniciar com https:// ou http://.".to_string());
@@ -779,9 +787,10 @@ pub fn save_sync_settings(
     let audit_id = Uuid::new_v4().to_string();
     let _ = conn.execute(
         "INSERT INTO audit_logs (id, user_id, action, entity_name, entity_id, details_json, ip_or_terminal, created_at)
-         VALUES (?1, NULL, 'UPDATE_SYNC_SETTINGS', 'sync_settings', '1', ?2, 'local', ?3)",
+         VALUES (?1, ?2, 'UPDATE_SYNC_SETTINGS', 'sync_settings', '1', ?3, 'local', ?4)",
         params![
             audit_id,
+            actor.id,
             serde_json::json!({
                 "api_url": clean_url,
                 "enabled": enabled,
@@ -804,7 +813,11 @@ pub fn save_sync_settings(
 }
 
 #[tauri::command]
-pub fn get_sync_status(db: State<'_, DatabaseManager>) -> Result<SyncStatusOverview, String> {
+pub fn get_sync_status(
+    db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+) -> Result<SyncStatusOverview, String> {
+    session.require_authenticated()?;
     let (pending, completed, failed, conflicts, last_sync, recent_items, stored) = {
         let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
@@ -890,11 +903,19 @@ pub fn get_sync_status(db: State<'_, DatabaseManager>) -> Result<SyncStatusOverv
 #[tauri::command]
 pub fn enqueue_sync_item(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     entity_name: String,
     entity_id: String,
     operation: String,
     payload_json: String,
 ) -> Result<String, String> {
+    session.require_authenticated()?;
+    require_licensed_module_write(&db, &app_handle, "sync")?;
+    let valid_ops = ["INSERT", "UPDATE", "DELETE"];
+    if !valid_ops.contains(&operation.as_str()) {
+        return Err(format!("Operação de sincronização inválida: '{}'.", operation));
+    }
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let id = Uuid::new_v4().to_string();
@@ -913,9 +934,11 @@ pub fn enqueue_sync_item(
 #[tauri::command]
 pub fn process_sync_queue(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     remote_url: Option<String>,
     token: Option<String>,
 ) -> Result<i64, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     process_sync_queue_in_conn(&conn, remote_url, token)
 }
@@ -923,15 +946,23 @@ pub fn process_sync_queue(
 #[tauri::command]
 pub fn pull_remote_sync_events(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     remote_url: Option<String>,
     token: Option<String>,
 ) -> Result<PullSyncResult, String> {
+    session.require_authenticated()?;
+    require_licensed_module_write(&db, &app_handle, "sync")?;
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     pull_remote_sync_events_in_conn(&mut conn, remote_url, token)
 }
 
 #[tauri::command]
-pub fn list_sync_conflicts(db: State<'_, DatabaseManager>) -> Result<Vec<SyncConflictItem>, String> {
+pub fn list_sync_conflicts(
+    db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+) -> Result<Vec<SyncConflictItem>, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     let mut stmt = conn
         .prepare(
@@ -963,8 +994,10 @@ pub fn list_sync_conflicts(db: State<'_, DatabaseManager>) -> Result<Vec<SyncCon
 #[tauri::command]
 pub fn resolve_sync_conflict(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     conflict_id: String,
 ) -> Result<bool, String> {
+    session.require_permission("settings.manage")?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     let rows = conn
         .execute(
@@ -976,7 +1009,11 @@ pub fn resolve_sync_conflict(
 }
 
 #[tauri::command]
-pub fn retry_failed_sync(db: State<'_, DatabaseManager>) -> Result<usize, String> {
+pub fn retry_failed_sync(
+    db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+) -> Result<usize, String> {
+    session.require_permission("settings.manage")?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     let rows = conn
         .execute(
@@ -988,7 +1025,11 @@ pub fn retry_failed_sync(db: State<'_, DatabaseManager>) -> Result<usize, String
 }
 
 #[tauri::command]
-pub fn clear_completed_sync(db: State<'_, DatabaseManager>) -> Result<usize, String> {
+pub fn clear_completed_sync(
+    db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+) -> Result<usize, String> {
+    session.require_permission("settings.manage")?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     let rows = conn
         .execute("DELETE FROM sync_queue WHERE status = 'completed'", [])

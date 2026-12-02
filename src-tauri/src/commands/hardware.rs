@@ -1,6 +1,7 @@
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use tauri::State;
+use crate::auth::session::SessionManager;
 use crate::db::DatabaseManager;
 use crate::hardware::spooler::{enumerate_windows_printers, send_raw_bytes_to_printer};
 use crate::hardware::EscPosBuilder;
@@ -37,7 +38,8 @@ fn format_qty(qty: f64) -> String {
 }
 
 #[tauri::command]
-pub fn list_system_printers() -> Result<Vec<PrinterInfo>, String> {
+pub fn list_system_printers(session: State<'_, SessionManager>) -> Result<Vec<PrinterInfo>, String> {
+    session.require_authenticated()?;
     let printers = enumerate_windows_printers()?;
     Ok(printers
         .into_iter()
@@ -52,7 +54,12 @@ pub fn list_system_printers() -> Result<Vec<PrinterInfo>, String> {
 }
 
 #[tauri::command]
-pub fn test_printer(printer_name: String, width_mm: u32) -> Result<bool, String> {
+pub fn test_printer(
+    session: State<'_, SessionManager>,
+    printer_name: String,
+    width_mm: u32,
+) -> Result<bool, String> {
+    session.require_authenticated()?;
     let normalized_width = if width_mm <= 58 { 58 } else { 80 };
     let mut builder = EscPosBuilder::new(normalized_width);
     let cols = builder.width_cols();
@@ -93,8 +100,11 @@ pub fn test_printer(printer_name: String, width_mm: u32) -> Result<bool, String>
 #[tauri::command]
 pub fn print_sale_receipt(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     payload: PrintSalePayload,
 ) -> Result<bool, String> {
+    // Reimpressão de comprovante histórico é sempre permitida para usuário autenticado
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     // 1. Dados comerciais (White Label)
@@ -252,7 +262,11 @@ pub fn print_sale_receipt(
 }
 
 #[tauri::command]
-pub fn trigger_cash_drawer(printer_name: String) -> Result<bool, String> {
+pub fn trigger_cash_drawer(
+    session: State<'_, SessionManager>,
+    printer_name: String,
+) -> Result<bool, String> {
+    session.require_authenticated()?;
     let mut builder = EscPosBuilder::new(80);
     builder.open_drawer();
     let bytes = builder.build();

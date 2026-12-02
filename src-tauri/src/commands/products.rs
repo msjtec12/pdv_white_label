@@ -2,6 +2,8 @@ use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
+use crate::auth::session::SessionManager;
+use crate::commands::license::require_licensed_module_write;
 use crate::db::DatabaseManager;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,7 +126,11 @@ pub struct StockMovementRecord {
 }
 
 #[tauri::command]
-pub fn list_categories(db: State<'_, DatabaseManager>) -> Result<Vec<CategoryItem>, String> {
+pub fn list_categories(
+    db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+) -> Result<Vec<CategoryItem>, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let mut stmt = conn
@@ -147,9 +153,16 @@ pub fn list_categories(db: State<'_, DatabaseManager>) -> Result<Vec<CategoryIte
 #[tauri::command]
 pub fn create_category(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     name: String,
     color_hex: Option<String>,
 ) -> Result<CategoryItem, String> {
+    session.require_permission("inventory.adjust")?;
+    require_licensed_module_write(&db, &app_handle, "products")?;
+    if name.trim().is_empty() {
+        return Err("O nome da categoria é obrigatório.".to_string());
+    }
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     let id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
@@ -163,7 +176,11 @@ pub fn create_category(
 }
 
 #[tauri::command]
-pub fn list_products(db: State<'_, DatabaseManager>) -> Result<Vec<ProductDetail>, String> {
+pub fn list_products(
+    db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+) -> Result<Vec<ProductDetail>, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let mut stmt = conn
@@ -391,8 +408,12 @@ pub fn create_product_in_conn(
 #[tauri::command]
 pub fn create_product(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: CreateProductPayload,
 ) -> Result<ProductDetail, String> {
+    session.require_permission("inventory.adjust")?;
+    require_licensed_module_write(&db, &app_handle, "products")?;
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     create_product_in_conn(&mut conn, payload)
 }
@@ -400,8 +421,18 @@ pub fn create_product(
 #[tauri::command]
 pub fn create_variant(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: CreateVariantPayload,
 ) -> Result<VariantDetail, String> {
+    session.require_permission("inventory.adjust")?;
+    require_licensed_module_write(&db, &app_handle, "products")?;
+    if payload.name.trim().is_empty() {
+        return Err("O nome da variante é obrigatório.".to_string());
+    }
+    if payload.sale_price_cents.unwrap_or(0) < 0 || payload.cost_price_cents.unwrap_or(0) < 0 {
+        return Err("Preços da variante não podem ser negativos.".to_string());
+    }
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     let variant_id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
@@ -445,8 +476,16 @@ pub fn create_variant(
 #[tauri::command]
 pub fn record_stock_movement(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: StockMovementPayload,
 ) -> Result<bool, String> {
+    session.require_permission("inventory.adjust")?;
+    session.require_actor_matches_or_manager(&payload.user_id)?;
+    require_licensed_module_write(&db, &app_handle, "inventory")?;
+    if !payload.quantity.is_finite() || payload.quantity <= 0.0 {
+        return Err("Quantidade da movimentação deve ser maior que zero.".to_string());
+    }
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     let now = chrono::Utc::now().to_rfc3339();
 
@@ -546,8 +585,10 @@ pub fn record_stock_movement(
 #[tauri::command]
 pub fn list_stock_movements(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     product_id: Option<String>,
 ) -> Result<Vec<StockMovementRecord>, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let sql = match product_id {
@@ -696,8 +737,12 @@ pub fn delete_product_in_conn(
 #[tauri::command]
 pub fn delete_product(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     product_id: String,
 ) -> Result<bool, String> {
+    session.require_permission("inventory.adjust")?;
+    require_licensed_module_write(&db, &app_handle, "products")?;
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     delete_product_in_conn(&mut conn, &product_id)
 }
@@ -766,8 +811,12 @@ pub fn delete_variant_in_conn(
 #[tauri::command]
 pub fn delete_variant(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     variant_id: String,
 ) -> Result<bool, String> {
+    session.require_permission("inventory.adjust")?;
+    require_licensed_module_write(&db, &app_handle, "products")?;
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     delete_variant_in_conn(&mut conn, &variant_id)
 }
@@ -959,8 +1008,12 @@ pub fn update_product_in_conn(
 #[tauri::command]
 pub fn update_product(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: UpdateProductPayload,
 ) -> Result<ProductDetail, String> {
+    session.require_permission("inventory.adjust")?;
+    require_licensed_module_write(&db, &app_handle, "products")?;
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     update_product_in_conn(&mut conn, payload)
 }
@@ -1086,8 +1139,12 @@ pub fn update_variant_in_conn(
 #[tauri::command]
 pub fn update_variant(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: UpdateVariantPayload,
 ) -> Result<VariantDetail, String> {
+    session.require_permission("inventory.adjust")?;
+    require_licensed_module_write(&db, &app_handle, "products")?;
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     update_variant_in_conn(&mut conn, payload)
 }

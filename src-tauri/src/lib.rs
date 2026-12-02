@@ -23,6 +23,7 @@ pub fn run() {
                 .expect("Falha crítica ao inicializar banco de dados SQLite e migrações");
 
             app.manage(db_manager);
+            app.manage(auth::session::SessionManager::new());
 
             Ok(())
         })
@@ -31,7 +32,14 @@ pub fn run() {
             commands::db::get_system_status,
             commands::white_label::get_white_label_config,
             commands::white_label::save_company_settings,
-            // Comandos de Autenticação e Usuários (Fase 2)
+            // Comandos de Primeiro Acesso, Sessão, Autenticação e Usuários (P0 Hardening)
+            commands::auth::get_setup_status,
+            commands::auth::complete_initial_setup,
+            commands::auth::get_active_session,
+            commands::auth::logout_session,
+            commands::auth::lock_session,
+            commands::auth::unlock_session_with_pin,
+            commands::auth::change_own_password,
             commands::auth::login,
             commands::auth::verify_pin,
             commands::auth::list_users,

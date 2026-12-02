@@ -2,7 +2,20 @@ import { invoke } from "@tauri-apps/api/core";
 
 export interface LicenseStatusInfo {
   is_valid: boolean;
-  status: "active" | "expired" | "invalid_machine" | "no_license" | "tampered" | "public_key_missing";
+  status:
+    | "active"
+    | "expired"
+    | "revoked"
+    | "invalid_machine"
+    | "no_license"
+    | "tampered"
+    | "public_key_missing";
+  policy_mode: "full" | "grace_offline" | "read_only_historical";
+  allows_commercial_writes: boolean;
+  allows_historical_read_and_export: boolean;
+  grace_days_remaining?: number | null;
+  enforcement_active: boolean;
+  policy_message: string;
   machine_id: string;
   client_name?: string | null;
   plan?: string | null;

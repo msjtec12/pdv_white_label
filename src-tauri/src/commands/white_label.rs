@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tauri::State;
 use uuid::Uuid;
+use crate::auth::session::SessionManager;
 use crate::db::DatabaseManager;
 use crate::white_label::{load_brand_config, BrandConfig};
 
@@ -68,8 +69,13 @@ pub fn get_white_label_config(db: State<'_, DatabaseManager>) -> Result<BrandCon
 #[tauri::command]
 pub fn save_company_settings(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     payload: UpdateSettingsPayload,
 ) -> Result<bool, String> {
+    let actor = session.require_permission("settings.manage")?;
+    if payload.app_name.trim().is_empty() || payload.company_name.trim().is_empty() {
+        return Err("Nome da aplicação e razão social da empresa são obrigatórios.".to_string());
+    }
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     let now = chrono::Utc::now().to_rfc3339();
 
@@ -138,7 +144,7 @@ pub fn save_company_settings(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             audit_id,
-            "system",
+            actor.id,
             "UPDATE_COMPANY_SETTINGS",
             "company_settings",
             "primary",

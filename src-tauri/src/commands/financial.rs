@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
 
+use crate::auth::session::SessionManager;
+use crate::commands::license::require_licensed_module_write;
 use crate::db::DatabaseManager;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -78,7 +80,9 @@ pub struct FinancialSummary {
 #[tauri::command]
 pub fn list_financial_categories(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
 ) -> Result<Vec<FinancialCategory>, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let mut stmt = conn
@@ -102,8 +106,10 @@ pub fn list_financial_categories(
 #[tauri::command]
 pub fn list_accounts_payable(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     status: Option<String>,
 ) -> Result<Vec<AccountPayableDetail>, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -203,8 +209,13 @@ pub fn list_accounts_payable(
 #[tauri::command]
 pub fn create_account_payable(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: CreateAccountPayablePayload,
 ) -> Result<AccountPayableDetail, String> {
+    session.require_permission("financial.manage")?;
+    require_licensed_module_write(&db, &app_handle, "financial")?;
+
     if payload.description.trim().is_empty() {
         return Err("A descrição da conta a pagar é obrigatória".to_string());
     }
@@ -266,9 +277,14 @@ pub fn create_account_payable(
 #[tauri::command]
 pub fn pay_account_payable(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payable_id: String,
     paid_amount_cents: Option<i64>,
 ) -> Result<bool, String> {
+    let actor = session.require_permission("financial.manage")?;
+    require_licensed_module_write(&db, &app_handle, "financial")?;
+
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let (current_amount, status): (i64, String) = conn
@@ -282,8 +298,15 @@ pub fn pay_account_payable(
     if status == "paid" {
         return Err("Esta conta já foi liquidada".to_string());
     }
+    if status == "canceled" {
+        return Err("Esta conta foi cancelada e não pode ser paga".to_string());
+    }
 
     let final_paid = paid_amount_cents.unwrap_or(current_amount);
+    if final_paid <= 0 {
+        return Err("O valor pago deve ser maior que zero".to_string());
+    }
+
     let now = chrono::Local::now().to_rfc3339();
 
     let rows = conn
@@ -295,14 +318,31 @@ pub fn pay_account_payable(
         )
         .map_err(|e| e.to_string())?;
 
+    let _ = conn.execute(
+        "INSERT INTO audit_logs (id, user_id, action, entity_name, entity_id, details_json, ip_or_terminal, created_at)
+         VALUES (?1, ?2, 'PAY_ACCOUNT_PAYABLE', 'accounts_payable', ?3, ?4, 'local', ?5)",
+        rusqlite::params![
+            Uuid::new_v4().to_string(),
+            actor.id,
+            payable_id,
+            serde_json::json!({ "paid_amount_cents": final_paid }).to_string(),
+            now
+        ],
+    );
+
     Ok(rows > 0)
 }
 
 #[tauri::command]
 pub fn cancel_account_payable(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payable_id: String,
 ) -> Result<bool, String> {
+    let actor = session.require_permission("financial.manage")?;
+    require_licensed_module_write(&db, &app_handle, "financial")?;
+
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let rows = conn
@@ -312,14 +352,27 @@ pub fn cancel_account_payable(
         )
         .map_err(|e| e.to_string())?;
 
+    let _ = conn.execute(
+        "INSERT INTO audit_logs (id, user_id, action, entity_name, entity_id, details_json, ip_or_terminal, created_at)
+         VALUES (?1, ?2, 'CANCEL_ACCOUNT_PAYABLE', 'accounts_payable', ?3, '{}', 'local', ?4)",
+        rusqlite::params![
+            Uuid::new_v4().to_string(),
+            actor.id,
+            payable_id,
+            chrono::Utc::now().to_rfc3339()
+        ],
+    );
+
     Ok(rows > 0)
 }
 
 #[tauri::command]
 pub fn list_accounts_receivable(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     status: Option<String>,
 ) -> Result<Vec<AccountReceivableDetail>, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -413,8 +466,13 @@ pub fn list_accounts_receivable(
 #[tauri::command]
 pub fn create_account_receivable(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: CreateAccountReceivablePayload,
 ) -> Result<AccountReceivableDetail, String> {
+    session.require_permission("financial.manage")?;
+    require_licensed_module_write(&db, &app_handle, "financial")?;
+
     if payload.description.trim().is_empty() {
         return Err("A descrição da conta a receber é obrigatória".to_string());
     }
@@ -467,9 +525,14 @@ pub fn create_account_receivable(
 #[tauri::command]
 pub fn receive_account_receivable(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     receivable_id: String,
     received_amount_cents: Option<i64>,
 ) -> Result<bool, String> {
+    let actor = session.require_permission("financial.manage")?;
+    require_licensed_module_write(&db, &app_handle, "financial")?;
+
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let (current_amount, status): (i64, String) = conn
@@ -483,8 +546,15 @@ pub fn receive_account_receivable(
     if status == "received" {
         return Err("Esta conta já foi recebida".to_string());
     }
+    if status == "canceled" {
+        return Err("Esta conta foi cancelada e não pode ser recebida".to_string());
+    }
 
     let final_received = received_amount_cents.unwrap_or(current_amount);
+    if final_received <= 0 {
+        return Err("O valor recebido deve ser maior que zero".to_string());
+    }
+
     let now = chrono::Local::now().to_rfc3339();
 
     let rows = conn
@@ -496,14 +566,31 @@ pub fn receive_account_receivable(
         )
         .map_err(|e| e.to_string())?;
 
+    let _ = conn.execute(
+        "INSERT INTO audit_logs (id, user_id, action, entity_name, entity_id, details_json, ip_or_terminal, created_at)
+         VALUES (?1, ?2, 'RECEIVE_ACCOUNT_RECEIVABLE', 'accounts_receivable', ?3, ?4, 'local', ?5)",
+        rusqlite::params![
+            Uuid::new_v4().to_string(),
+            actor.id,
+            receivable_id,
+            serde_json::json!({ "received_amount_cents": final_received }).to_string(),
+            now
+        ],
+    );
+
     Ok(rows > 0)
 }
 
 #[tauri::command]
 pub fn cancel_account_receivable(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     receivable_id: String,
 ) -> Result<bool, String> {
+    let actor = session.require_permission("financial.manage")?;
+    require_licensed_module_write(&db, &app_handle, "financial")?;
+
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let rows = conn
@@ -513,13 +600,26 @@ pub fn cancel_account_receivable(
         )
         .map_err(|e| e.to_string())?;
 
+    let _ = conn.execute(
+        "INSERT INTO audit_logs (id, user_id, action, entity_name, entity_id, details_json, ip_or_terminal, created_at)
+         VALUES (?1, ?2, 'CANCEL_ACCOUNT_RECEIVABLE', 'accounts_receivable', ?3, '{}', 'local', ?4)",
+        rusqlite::params![
+            Uuid::new_v4().to_string(),
+            actor.id,
+            receivable_id,
+            chrono::Utc::now().to_rfc3339()
+        ],
+    );
+
     Ok(rows > 0)
 }
 
 #[tauri::command]
 pub fn get_financial_summary(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
 ) -> Result<FinancialSummary, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();

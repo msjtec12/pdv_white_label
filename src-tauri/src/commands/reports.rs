@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tauri::State;
 
+use crate::auth::session::SessionManager;
 use crate::db::DatabaseManager;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -45,9 +46,12 @@ pub struct CashFlowReportItem {
 #[tauri::command]
 pub fn get_sales_report(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     start_date: Option<String>,
     end_date: Option<String>,
 ) -> Result<SalesReportSummary, String> {
+    // Relatórios históricos NUNCA são bloqueados por licença
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let p_start = start_date.unwrap_or_else(|| {
@@ -138,11 +142,13 @@ pub fn get_sales_report(
 #[tauri::command]
 pub fn get_top_products_report(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     limit: Option<i64>,
 ) -> Result<Vec<TopProductReportItem>, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
-    let lim = limit.unwrap_or(10);
+    let lim = limit.unwrap_or(10).clamp(1, 200);
 
     let total_revenue: i64 = conn
         .query_row(
@@ -195,11 +201,13 @@ pub fn get_top_products_report(
 #[tauri::command]
 pub fn get_cash_flow_report(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     days: Option<i64>,
 ) -> Result<Vec<CashFlowReportItem>, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
-    let num_days = days.unwrap_or(14);
+    let num_days = days.unwrap_or(14).clamp(1, 365);
     let mut result_map: HashMap<String, (i64, i64)> = HashMap::new();
 
     let now = chrono::Local::now();

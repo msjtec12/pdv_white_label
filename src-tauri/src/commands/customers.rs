@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
 
+use crate::auth::session::SessionManager;
+use crate::commands::license::require_licensed_module_write;
 use crate::db::DatabaseManager;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -43,8 +45,10 @@ pub struct UpdateCustomerPayload {
 #[tauri::command]
 pub fn list_customers(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     search: Option<String>,
 ) -> Result<Vec<Customer>, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let query = match search {
@@ -117,8 +121,12 @@ pub fn list_customers(
 #[tauri::command]
 pub fn create_customer(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: CreateCustomerPayload,
 ) -> Result<Customer, String> {
+    session.require_permission("crm.manage")?;
+    require_licensed_module_write(&db, &app_handle, "crm")?;
     if payload.name.trim().is_empty() {
         return Err("O nome do cliente é obrigatório".to_string());
     }
@@ -162,8 +170,12 @@ pub fn create_customer(
 #[tauri::command]
 pub fn update_customer(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: UpdateCustomerPayload,
 ) -> Result<Customer, String> {
+    session.require_permission("crm.manage")?;
+    require_licensed_module_write(&db, &app_handle, "crm")?;
     if payload.name.trim().is_empty() {
         return Err("O nome do cliente é obrigatório".to_string());
     }
@@ -219,8 +231,12 @@ pub fn update_customer(
 #[tauri::command]
 pub fn delete_customer(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     customer_id: String,
 ) -> Result<bool, String> {
+    session.require_permission("crm.manage")?;
+    require_licensed_module_write(&db, &app_handle, "crm")?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     let now = chrono::Local::now().to_rfc3339();
 
@@ -237,9 +253,16 @@ pub fn delete_customer(
 #[tauri::command]
 pub fn adjust_loyalty_points(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     customer_id: String,
     points_delta: i64,
 ) -> Result<i64, String> {
+    session.require_permission("crm.manage")?;
+    require_licensed_module_write(&db, &app_handle, "crm")?;
+    if points_delta.abs() > 1_000_000 {
+        return Err("Ajuste de pontos fora do intervalo permitido.".to_string());
+    }
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     let now = chrono::Local::now().to_rfc3339();
 

@@ -142,7 +142,7 @@ export const LicenseModule: React.FC = () => {
               variant={
                 licenseInfo.status === "active"
                   ? "success"
-                  : licenseInfo.status === "no_license"
+                  : licenseInfo.policy_mode === "grace_offline" || licenseInfo.status === "no_license"
                   ? "warning"
                   : "danger"
               }
@@ -150,10 +150,14 @@ export const LicenseModule: React.FC = () => {
             >
               {licenseInfo.status === "active"
                 ? "Licença Ed25519 Ativa"
+                : licenseInfo.policy_mode === "grace_offline"
+                ? `Tolerância Offline (${licenseInfo.grace_days_remaining ?? 0}d restantes)`
                 : licenseInfo.status === "no_license"
                 ? "Sem Licença Instalada"
+                : licenseInfo.status === "revoked"
+                ? "Licença Revogada (Histórico Liberado)"
                 : licenseInfo.status === "expired"
-                ? "Licença Expirada (Consulta Preservada)"
+                ? "Licença Expirada (Somente Leitura Histórica)"
                 : licenseInfo.status === "invalid_machine"
                 ? "Terminal Não Autorizado"
                 : licenseInfo.status === "public_key_missing"
@@ -161,6 +165,12 @@ export const LicenseModule: React.FC = () => {
                 : "Assinatura Inválida / Adulterada"}
             </Badge>
           </div>
+
+          {licenseInfo.policy_message && (
+            <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300">
+              <strong>Política Ativa:</strong> {licenseInfo.policy_message}
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
             <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-800 flex flex-col gap-1">

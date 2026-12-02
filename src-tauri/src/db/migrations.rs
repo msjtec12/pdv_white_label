@@ -554,5 +554,54 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
 
+    if current_version < 7 {
+        let tx = conn.transaction()?;
+
+        tx.execute_batch(
+            "
+            -- Migration 7 (P0 Hardening): suporte a primeiro acesso obrigatório, bloqueio de credenciais padrão e estado de segurança
+            ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;
+
+            CREATE TABLE IF NOT EXISTS app_security_state (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                setup_completed INTEGER NOT NULL DEFAULT 0,
+                default_admin_blocked INTEGER NOT NULL DEFAULT 1,
+                license_revoked INTEGER NOT NULL DEFAULT 0,
+                last_license_check_at TEXT,
+                offline_grace_until TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            -- Marcar administrador padrão para troca obrigatória se ainda usa o hash legado de admin123
+            UPDATE users
+            SET must_change_password = 1
+            WHERE id = 'usr-admin-01'
+              AND password_hash = 'sha256$1000$konnexy_salt_seed_2026$fa14d33145705179267e0a7157d06d7632062db7419c157860121ab78fee74df';
+
+            -- Se o admin já alterou sua senha anteriormente, preservar setup_completed = 1; caso contrário exigir Assistente de Primeiro Acesso
+            INSERT OR IGNORE INTO app_security_state (id, setup_completed, default_admin_blocked, license_revoked, updated_at)
+            VALUES (
+                1,
+                CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM users
+                        WHERE id = 'usr-admin-01'
+                          AND password_hash = 'sha256$1000$konnexy_salt_seed_2026$fa14d33145705179267e0a7157d06d7632062db7419c157860121ab78fee74df'
+                    ) THEN 0
+                    ELSE 1
+                END,
+                1,
+                0,
+                datetime('now')
+            );
+
+            INSERT INTO schema_migrations (version, applied_at)
+            VALUES (7, datetime('now'));
+            "
+        )?;
+
+        tx.commit()?;
+    }
+
     Ok(())
 }

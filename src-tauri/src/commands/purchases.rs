@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
 
+use crate::auth::session::SessionManager;
+use crate::commands::license::require_licensed_module_write;
+use crate::commands::sales::calculate_line_gross_cents;
 use crate::db::DatabaseManager;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -56,11 +59,13 @@ pub struct ReceivePurchasePayload {
 #[tauri::command]
 pub fn list_purchases(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     limit: Option<i64>,
 ) -> Result<Vec<PurchaseDetail>, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
-    let lim = limit.unwrap_or(50);
+    let lim = limit.unwrap_or(50).clamp(1, 500);
     let mut stmt = conn
         .prepare(
             "SELECT p.id, p.purchase_number, p.supplier_id, s.name, p.invoice_number, 
@@ -141,8 +146,12 @@ pub fn list_purchases(
 #[tauri::command]
 pub fn create_purchase(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: CreatePurchasePayload,
 ) -> Result<PurchaseDetail, String> {
+    session.require_permission("purchases.manage")?;
+    require_licensed_module_write(&db, &app_handle, "purchases")?;
     if payload.items.is_empty() {
         return Err("A compra deve conter ao menos um item".to_string());
     }
@@ -172,8 +181,10 @@ pub fn create_purchase(
             return Err("O custo unitário não pode ser negativo".to_string());
         }
 
-        let item_total = (it.quantity * it.unit_cost_cents as f64).round() as i64;
-        total_cents += item_total;
+        let item_total = calculate_line_gross_cents(it.unit_cost_cents, it.quantity)?;
+        total_cents = total_cents
+            .checked_add(item_total)
+            .ok_or_else(|| "Overflow no valor total da compra".to_string())?;
 
         let item_id = format!("pit-{}", Uuid::new_v4().simple());
 
@@ -251,8 +262,13 @@ pub fn create_purchase(
 #[tauri::command]
 pub fn receive_purchase(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: ReceivePurchasePayload,
 ) -> Result<PurchaseDetail, String> {
+    session.require_permission("purchases.manage")?;
+    session.require_actor_matches_or_manager(&payload.user_id)?;
+    require_licensed_module_write(&db, &app_handle, "purchases")?;
     let mut conn = db.conn.lock().map_err(|e| e.to_string())?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
 
@@ -411,8 +427,12 @@ pub fn receive_purchase(
 #[tauri::command]
 pub fn cancel_purchase(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     purchase_id: String,
 ) -> Result<bool, String> {
+    session.require_permission("purchases.manage")?;
+    require_licensed_module_write(&db, &app_handle, "purchases")?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let status: String = conn
