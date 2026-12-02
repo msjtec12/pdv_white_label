@@ -1,7 +1,9 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
   :root {
+    color-scheme: light;
     --background: #f8fafc;
     --foreground: #0f172a;
     --card: #ffffff;
@@ -26,6 +28,7 @@
   }
 
   .dark {
+    color-scheme: dark;
     --background: #090d16;
     --foreground: #f8fafc;
     --card: #0f172a;
@@ -46,6 +49,22 @@
     --border: #1e293b;
     --input: #1e293b;
     --ring: #38bdf8;
+  }
+
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+  }
+
+  input,
+  select,
+  textarea {
+    color: var(--foreground);
+  }
+
+  .dark select option {
+    background-color: #0f172a;
+    color: #f8fafc;
   }
 }
 
