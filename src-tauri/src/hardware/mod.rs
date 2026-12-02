@@ -1,11 +1,43 @@
 //! Motor Nativo de Impressão ESC/POS e Abstração de Hardware Comercial
 //!
 //! Suporta impressoras térmicas de 58mm (32 colunas) e 80mm (48 colunas),
-//! formatação de texto, alinhamento, corte de guilhotina e abertura de gaveta.
+//! formatação de texto compatível com ASCII/ESC-POS, alinhamento, corte de guilhotina
+//! e abertura de gaveta via Windows Spooler RAW (`spooler.rs`).
+
+pub mod spooler;
 
 pub struct EscPosBuilder {
     buffer: Vec<u8>,
     width_cols: usize,
+}
+
+/// Converte texto UTF-8 (incluindo acentos PT-BR) para ASCII limpo de 1 byte por caractere,
+/// garantindo largura exata de colunas em qualquer impressora térmica 58mm/80mm sem corrupção de codepage.
+fn sanitize_escpos_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => out.push('a'),
+            'Á' | 'À' | 'Â' | 'Ã' | 'Ä' => out.push('A'),
+            'é' | 'è' | 'ê' | 'ë' => out.push('e'),
+            'É' | 'È' | 'Ê' | 'Ë' => out.push('E'),
+            'í' | 'ì' | 'î' | 'ï' => out.push('i'),
+            'Í' | 'Ì' | 'Î' | 'Ï' => out.push('I'),
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => out.push('o'),
+            'Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' => out.push('O'),
+            'ú' | 'ù' | 'û' | 'ü' => out.push('u'),
+            'Ú' | 'Ù' | 'Û' | 'Ü' => out.push('U'),
+            'ç' => out.push('c'),
+            'Ç' => out.push('C'),
+            'ñ' => out.push('n'),
+            'Ñ' => out.push('N'),
+            'º' | '°' => out.push('o'),
+            'ª' => out.push('a'),
+            c if c.is_ascii() && (c >= ' ' || c == '\n' || c == '\r' || c == '\t') => out.push(c),
+            _ => out.push(' '),
+        }
+    }
+    out
 }
 
 impl EscPosBuilder {
@@ -18,6 +50,10 @@ impl EscPosBuilder {
         // Inicializar impressora (ESC @)
         builder.buffer.extend_from_slice(&[0x1B, 0x40]);
         builder
+    }
+
+    pub fn width_cols(&self) -> usize {
+        self.width_cols
     }
 
     pub fn align_left(&mut self) -> &mut Self {
@@ -41,7 +77,8 @@ impl EscPosBuilder {
     }
 
     pub fn text(&mut self, text: &str) -> &mut Self {
-        self.buffer.extend_from_slice(text.as_bytes());
+        let clean = sanitize_escpos_text(text);
+        self.buffer.extend_from_slice(clean.as_bytes());
         self
     }
 
@@ -64,16 +101,17 @@ impl EscPosBuilder {
     }
 
     pub fn row(&mut self, left: &str, right: &str) -> &mut Self {
-        let left_len = left.chars().count();
-        let right_len = right.chars().count();
+        let clean_left = sanitize_escpos_text(left);
+        let clean_right = sanitize_escpos_text(right);
+        let left_len = clean_left.chars().count();
+        let right_len = clean_right.chars().count();
 
         if left_len + right_len >= self.width_cols {
-            // Linha muito longa: imprime left na linha atual e right alinhado à direita na próxima
-            self.text_line(left);
-            self.align_right().text_line(right).align_left();
+            self.text_line(&clean_left);
+            self.align_right().text_line(&clean_right).align_left();
         } else {
             let spaces = " ".repeat(self.width_cols - left_len - right_len);
-            let combined = format!("{}{}{}", left, spaces, right);
+            let combined = format!("{}{}{}", clean_left, spaces, clean_right);
             self.text_line(&combined);
         }
         self
@@ -115,7 +153,7 @@ mod tests {
         builder
             .align_center()
             .bold(true)
-            .text_line("TESTE PDV CORE")
+            .text_line("TESTE PDV CORE — AÇÃO")
             .bold(false)
             .divider()
             .row("ITEM A", "R$ 10,00")
@@ -123,10 +161,9 @@ mod tests {
 
         let bytes = builder.build();
         assert!(!bytes.is_empty());
-        // Deve conter ESC @ no início
         assert_eq!(&bytes[0..2], &[0x1B, 0x40]);
-        // Deve conter comando de corte GS V 0 no final
         assert_eq!(&bytes[bytes.len() - 3..], &[0x1D, 0x56, 0x00]);
+        assert!(String::from_utf8_lossy(&bytes).contains("ACAO"));
     }
 
     #[test]

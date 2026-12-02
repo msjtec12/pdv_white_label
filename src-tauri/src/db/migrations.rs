@@ -282,7 +282,7 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
                 'usr-admin-01',
                 'Administrador do Sistema',
                 'admin',
-                'sha256$1000$konnexy_salt_seed_2026$83103fe36691c49b0ff64205510657a07775960ce017833075b349cae22bc7ad',
+                'sha256$1000$konnexy_salt_seed_2026$fa14d33145705179267e0a7157d06d7632062db7419c157860121ab78fee74df',
                 'admin',
                 '1234',
                 1,
@@ -458,6 +458,182 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
             -- Registro da Versão 3
             INSERT INTO schema_migrations (version, applied_at)
             VALUES (3, datetime('now'));
+            "
+        )?;
+
+        tx.commit()?;
+    }
+
+    if current_version < 4 {
+        let tx = conn.transaction()?;
+
+        tx.execute_batch(
+            "
+            -- Migration 4: suporte completo a variantes em sale_items e stock_movements + configuração de sincronização
+            ALTER TABLE sale_items ADD COLUMN variant_id TEXT;
+            ALTER TABLE stock_movements ADD COLUMN variant_id TEXT;
+
+            CREATE INDEX IF NOT EXISTS idx_sale_items_variant ON sale_items(variant_id);
+            CREATE INDEX IF NOT EXISTS idx_stock_movements_variant ON stock_movements(variant_id);
+
+            CREATE TABLE IF NOT EXISTS sync_settings (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                api_url TEXT NOT NULL DEFAULT '',
+                installation_id TEXT NOT NULL DEFAULT '',
+                sync_token TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+
+            INSERT OR IGNORE INTO sync_settings (id, api_url, installation_id, sync_token, enabled, updated_at)
+            VALUES (1, '', '', '', 0, datetime('now'));
+
+            INSERT INTO schema_migrations (version, applied_at)
+            VALUES (4, datetime('now'));
+            "
+        )?;
+
+        tx.commit()?;
+    }
+
+    if current_version < 5 {
+        let tx = conn.transaction()?;
+
+        tx.execute_batch(
+            "
+            -- Migration 5: corrigir hash inicial incorreto do usuário admin sem sobrescrever senhas já alteradas
+            UPDATE users
+            SET password_hash = 'sha256$1000$konnexy_salt_seed_2026$fa14d33145705179267e0a7157d06d7632062db7419c157860121ab78fee74df',
+                updated_at = datetime('now')
+            WHERE id = 'usr-admin-01'
+              AND password_hash = 'sha256$1000$konnexy_salt_seed_2026$83103fe36691c49b0ff64205510657a07775960ce017833075b349cae22bc7ad';
+
+            INSERT INTO schema_migrations (version, applied_at)
+            VALUES (5, datetime('now'));
+            "
+        )?;
+
+        tx.commit()?;
+    }
+
+    if current_version < 6 {
+        let tx = conn.transaction()?;
+
+        tx.execute_batch(
+            "
+            -- Migration 6: suporte opcional a sincronização bidirecional multi-caixas (pull idempotente + conflitos explícitos)
+            ALTER TABLE sync_settings ADD COLUMN multi_terminal_enabled INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE sync_settings ADD COLUMN last_pull_cursor TEXT NOT NULL DEFAULT '';
+
+            CREATE TABLE IF NOT EXISTS sync_applied_events (
+                event_id TEXT PRIMARY KEY NOT NULL,
+                source_installation_id TEXT NOT NULL,
+                entity_name TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sync_conflicts (
+                id TEXT PRIMARY KEY NOT NULL,
+                event_id TEXT NOT NULL,
+                entity_name TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                conflict_reason TEXT NOT NULL,
+                remote_payload_json TEXT NOT NULL,
+                resolved INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_sync_conflicts_resolved ON sync_conflicts(resolved, created_at DESC);
+
+            INSERT INTO schema_migrations (version, applied_at)
+            VALUES (6, datetime('now'));
+            "
+        )?;
+
+        tx.commit()?;
+    }
+
+    if current_version < 7 {
+        let tx = conn.transaction()?;
+
+        tx.execute_batch(
+            "
+            -- Migration 7 (P0 Hardening): suporte a primeiro acesso obrigatório, bloqueio de credenciais padrão e estado de segurança
+            ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;
+
+            CREATE TABLE IF NOT EXISTS app_security_state (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                setup_completed INTEGER NOT NULL DEFAULT 0,
+                default_admin_blocked INTEGER NOT NULL DEFAULT 1,
+                license_revoked INTEGER NOT NULL DEFAULT 0,
+                last_license_check_at TEXT,
+                offline_grace_until TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            -- Marcar administrador padrão para troca obrigatória se ainda usa o hash legado de admin123
+            UPDATE users
+            SET must_change_password = 1
+            WHERE id = 'usr-admin-01'
+              AND password_hash = 'sha256$1000$konnexy_salt_seed_2026$fa14d33145705179267e0a7157d06d7632062db7419c157860121ab78fee74df';
+
+            -- Se o admin já alterou sua senha anteriormente, preservar setup_completed = 1; caso contrário exigir Assistente de Primeiro Acesso
+            INSERT OR IGNORE INTO app_security_state (id, setup_completed, default_admin_blocked, license_revoked, updated_at)
+            VALUES (
+                1,
+                CASE
+                    WHEN EXISTS (
+                        SELECT 1 FROM users
+                        WHERE id = 'usr-admin-01'
+                          AND password_hash = 'sha256$1000$konnexy_salt_seed_2026$fa14d33145705179267e0a7157d06d7632062db7419c157860121ab78fee74df'
+                    ) THEN 0
+                    ELSE 1
+                END,
+                1,
+                0,
+                datetime('now')
+            );
+
+            INSERT INTO schema_migrations (version, applied_at)
+            VALUES (7, datetime('now'));
+            "
+        )?;
+
+        tx.commit()?;
+    }
+
+    if current_version < 8 {
+        let tx = conn.transaction()?;
+
+        tx.execute_batch(
+            "
+            -- Migration 8 (P1/P2): configuração de backup automático + índices compostos de performance
+            CREATE TABLE IF NOT EXISTS backup_settings (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                auto_enabled INTEGER NOT NULL DEFAULT 1,
+                interval_hours INTEGER NOT NULL DEFAULT 24,
+                retention_count INTEGER NOT NULL DEFAULT 14,
+                custom_dir TEXT NOT NULL DEFAULT '',
+                last_auto_backup_at TEXT,
+                updated_at TEXT NOT NULL
+            );
+
+            INSERT OR IGNORE INTO backup_settings (id, auto_enabled, interval_hours, retention_count, custom_dir, updated_at)
+            VALUES (1, 1, 24, 14, '', datetime('now'));
+
+            -- Índices compostos aditivos para relatórios, auditoria, catálogo e fechamento de caixa (P2)
+            CREATE INDEX IF NOT EXISTS idx_sales_status_created ON sales(status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_sale_items_sale ON sale_items(sale_id);
+            CREATE INDEX IF NOT EXISTS idx_sale_items_product ON sale_items(product_id);
+            CREATE INDEX IF NOT EXISTS idx_sale_payments_sale ON sale_payments(sale_id);
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_products_active_deleted ON products(deleted_at, active, name);
+            CREATE INDEX IF NOT EXISTS idx_cash_movements_session ON cash_movements(session_id, type);
+
+            INSERT INTO schema_migrations (version, applied_at)
+            VALUES (8, datetime('now'));
             "
         )?;
 

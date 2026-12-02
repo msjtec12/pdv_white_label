@@ -6,6 +6,7 @@ node_modules
 # Build artifacts
 dist
 dist-ssr
+dist-installers
 build
 *.local
 
@@ -41,3 +42,6 @@ Thumbs.db
 *.njsproj
 *.sln
 *.sw?
+
+.vercel
+.env*.local

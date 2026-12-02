@@ -1,5 +1,5 @@
 /**
- * Konnexy PDV Core — Camada de Autenticação, Usuários e RBAC (Fase 2)
+ * Konnexy PDV Core — Camada de Autenticação, Primeiro Acesso, Sessão e RBAC (P0 Hardening)
  */
 
 export interface UserProfile {
@@ -9,7 +9,40 @@ export interface UserProfile {
   role: "admin" | "manager" | "cashier" | "operator";
   pin_code?: string;
   active: boolean;
+  must_change_password?: boolean;
   permissions: string[];
+}
+
+export interface SetupStatus {
+  setup_completed: boolean;
+  requires_initial_setup: boolean;
+  default_admin_blocked: boolean;
+  has_company_settings: boolean;
+  commercial_mode: boolean;
+}
+
+export interface InitialSetupPayload {
+  admin_name: string;
+  admin_username: string;
+  admin_password: string;
+  admin_pin: string;
+  app_name?: string;
+  company_name: string;
+  trade_name?: string;
+  cnpj?: string;
+  phone?: string;
+  email?: string;
+}
+
+export interface SessionSnapshot {
+  user: UserProfile | null;
+  locked: boolean;
+}
+
+export interface ChangePasswordPayload {
+  current_password: string;
+  new_password: string;
+  new_pin?: string;
 }
 
 export interface LoginCredentials {
@@ -41,19 +74,22 @@ export interface UpdateUserData {
   permissions: string[];
 }
 
-const isTauriEnv = () => {
+export const isTauriEnv = () => {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 };
 
-// Mock de usuários para ambiente web e desenvolvimento
+// Mock exclusivo para testes unitários/browser dev sem Tauri
+let mockSetupCompleted = false;
+const mockPasswords: Record<string, string> = {};
 let mockUsers: UserProfile[] = [
   {
     id: "usr-admin-01",
     name: "Administrador do Sistema",
     username: "admin",
     role: "admin",
-    pin_code: "1234",
+    pin_code: undefined,
     active: true,
+    must_change_password: true,
     permissions: [
       "pos.apply_discount",
       "pos.cancel_item",
@@ -63,23 +99,98 @@ let mockUsers: UserProfile[] = [
       "inventory.adjust",
       "inventory.view_cost",
       "financial.view_profit",
+      "financial.manage",
+      "crm.manage",
+      "purchases.manage",
+      "reports.view",
       "users.manage",
       "settings.manage",
     ],
   },
-  {
-    id: "usr-cashier-01",
-    name: "Operador de Caixa",
-    username: "caixa",
-    role: "cashier",
-    pin_code: "0000",
-    active: true,
-    permissions: [
-      "pos.apply_discount",
-      "pos.cancel_item",
-    ],
-  },
 ];
+
+export async function getSetupStatusIpc(): Promise<SetupStatus> {
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<SetupStatus>("get_setup_status");
+  }
+  return {
+    setup_completed: mockSetupCompleted,
+    requires_initial_setup: !mockSetupCompleted,
+    default_admin_blocked: true,
+    has_company_settings: mockSetupCompleted,
+    commercial_mode: false,
+  };
+}
+
+export async function completeInitialSetupIpc(
+  payload: InitialSetupPayload
+): Promise<UserProfile> {
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<UserProfile>("complete_initial_setup", { payload });
+  }
+  if (payload.admin_password.trim().toLowerCase() === "admin123" || payload.admin_password.length < 8) {
+    throw new Error("Senha padrão ou fraca não permitida na configuração inicial.");
+  }
+  if (["0000", "1111", "1234", "4321", "9999"].includes(payload.admin_pin.trim())) {
+    throw new Error("PIN padrão/trivial não permitido na configuração inicial.");
+  }
+  mockSetupCompleted = true;
+  const normalizedUser = payload.admin_username.trim().toLowerCase();
+  mockPasswords[normalizedUser] = payload.admin_password;
+  const admin: UserProfile = {
+    ...mockUsers[0],
+    name: payload.admin_name,
+    username: normalizedUser,
+    pin_code: payload.admin_pin,
+    must_change_password: false,
+  };
+  mockUsers[0] = admin;
+  return admin;
+}
+
+export async function getActiveSessionIpc(): Promise<SessionSnapshot> {
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<SessionSnapshot>("get_active_session");
+  }
+  return { user: null, locked: false };
+}
+
+export async function logoutSessionIpc(): Promise<boolean> {
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<boolean>("logout_session");
+  }
+  return true;
+}
+
+export async function lockSessionIpc(): Promise<boolean> {
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<boolean>("lock_session");
+  }
+  return true;
+}
+
+export async function unlockSessionWithPinIpc(pinCode: string): Promise<UserProfile> {
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<UserProfile>("unlock_session_with_pin", { pinCode });
+  }
+  const user = mockUsers.find((u) => u.pin_code === pinCode && u.active);
+  if (!user) throw new Error("PIN incorreto ou não cadastrado");
+  return user;
+}
+
+export async function changeOwnPasswordIpc(payload: ChangePasswordPayload): Promise<boolean> {
+  if (isTauriEnv()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<boolean>("change_own_password", { payload });
+  }
+  return true;
+}
 
 export async function loginIpc(credentials: LoginCredentials): Promise<UserProfile> {
   if (isTauriEnv()) {
@@ -87,7 +198,10 @@ export async function loginIpc(credentials: LoginCredentials): Promise<UserProfi
     return await invoke<UserProfile>("login", { credentials });
   }
 
-  // Fallback dev browser
+  if (!mockSetupCompleted) {
+    throw new Error("Configuração inicial pendente: credenciais padrão bloqueadas.");
+  }
+
   const user = mockUsers.find(
     (u) => u.username.toLowerCase() === credentials.username.toLowerCase()
   );
@@ -97,9 +211,8 @@ export async function loginIpc(credentials: LoginCredentials): Promise<UserProfi
   if (!user.active) {
     throw new Error("Usuário desativado pelo administrador");
   }
-  // No mock dev, senha aceita padrão ou admin123
-  if (credentials.password !== "admin123" && credentials.password !== "123456") {
-    throw new Error("Usuário ou senha inválidos (senha dev: admin123)");
+  if (mockPasswords[user.username.toLowerCase()] !== credentials.password) {
+    throw new Error("Usuário ou senha inválidos");
   }
   return user;
 }

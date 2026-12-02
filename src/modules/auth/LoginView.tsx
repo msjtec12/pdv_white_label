@@ -4,14 +4,15 @@ import { useWhiteLabel } from "../../white-label/WhiteLabelContext";
 import { Card } from "../../design-system/components/Card";
 import { Input } from "../../design-system/components/Input";
 import { Button } from "../../design-system/components/Button";
-import { Store, KeyRound, ShieldAlert } from "lucide-react";
+import { Store, KeyRound, ShieldAlert, Lock } from "lucide-react";
 
 export const LoginView: React.FC = () => {
   const { login } = useAuth();
   const { config } = useWhiteLabel();
 
-  const [username, setUsername] = useState("admin");
-  const [password, setPassword] = useState("admin123");
+  // Sem credenciais pré-preenchidas ou senhas padrão expostas em produção
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -21,7 +22,7 @@ export const LoginView: React.FC = () => {
     setIsLoading(true);
 
     try {
-      await login({ username, password });
+      await login({ username: username.trim(), password });
     } catch (err: unknown) {
       if (err instanceof Error) {
         setError(err.message);
@@ -58,7 +59,7 @@ export const LoginView: React.FC = () => {
               Acesso ao Terminal PDV
             </h2>
             <p className="text-xs text-slate-400 mt-1">
-              Autenticação local segura no SQLite com controle RBAC
+              Autenticação local Argon2id no SQLite com controle RBAC
             </p>
           </div>
 
@@ -75,6 +76,7 @@ export const LoginView: React.FC = () => {
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               placeholder="Digite seu usuário..."
+              autoComplete="username"
               required
               autoFocus
             />
@@ -85,12 +87,13 @@ export const LoginView: React.FC = () => {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Digite sua senha..."
+              autoComplete="current-password"
               required
             />
 
-            <div className="p-2.5 rounded bg-slate-800/60 border border-slate-700/50 text-[11px] text-slate-400 flex items-center justify-between">
-              <span>Acesso Padrão Fase 2:</span>
-              <span className="font-mono text-slate-300">admin / admin123</span>
+            <div className="p-2.5 rounded bg-slate-800/60 border border-slate-700/50 text-[11px] text-slate-400 flex items-center gap-2">
+              <Lock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span>Acesso restrito a operadores cadastrados com credenciais exclusivas.</span>
             </div>
 
             <Button
@@ -105,7 +108,7 @@ export const LoginView: React.FC = () => {
         </Card>
 
         <div className="text-center text-[11px] text-slate-500">
-          Terminal 01 • Persistência Offline-First Local • Modo WAL
+          Persistência Offline-First Local • SQLite WAL • Proteção Argon2id
         </div>
       </div>
     </div>

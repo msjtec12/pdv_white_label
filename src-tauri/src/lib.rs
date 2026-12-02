@@ -3,9 +3,11 @@ pub mod commands;
 pub mod db;
 pub mod domain;
 pub mod hardware;
+pub mod security;
 pub mod white_label;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use tauri::Manager;
 
 pub fn run() {
@@ -18,11 +20,21 @@ pub fn run() {
                 .unwrap_or_else(|_| PathBuf::from("./data"));
             
             let db_path = app_data_dir.join("pdv_core.db");
+            let backup_dir = app_data_dir.join("backups");
             
-            let db_manager = db::DatabaseManager::new(db_path)
+            let db_manager = db::DatabaseManager::new(db_path.clone())
                 .expect("Falha crítica ao inicializar banco de dados SQLite e migrações");
 
+            let sync_worker_state = Arc::new(commands::sync::SyncWorkerState::new());
+            commands::sync::spawn_background_sync_worker(
+                db_path,
+                backup_dir,
+                Arc::clone(&sync_worker_state),
+            );
+
             app.manage(db_manager);
+            app.manage(auth::session::SessionManager::new());
+            app.manage(sync_worker_state);
 
             Ok(())
         })
@@ -31,7 +43,14 @@ pub fn run() {
             commands::db::get_system_status,
             commands::white_label::get_white_label_config,
             commands::white_label::save_company_settings,
-            // Comandos de Autenticação e Usuários (Fase 2)
+            // Comandos de Primeiro Acesso, Sessão, Autenticação e Usuários (P0 Hardening)
+            commands::auth::get_setup_status,
+            commands::auth::complete_initial_setup,
+            commands::auth::get_active_session,
+            commands::auth::logout_session,
+            commands::auth::lock_session,
+            commands::auth::unlock_session_with_pin,
+            commands::auth::change_own_password,
             commands::auth::login,
             commands::auth::verify_pin,
             commands::auth::list_users,
@@ -42,9 +61,14 @@ pub fn run() {
             commands::products::create_category,
             commands::products::list_products,
             commands::products::create_product,
+            commands::products::update_product,
+            commands::products::delete_product,
             commands::products::create_variant,
+            commands::products::update_variant,
+            commands::products::delete_variant,
             commands::products::record_stock_movement,
             commands::products::list_stock_movements,
+            commands::products::import_products_csv,
             // Comandos de Caixa e Sessões (Fase 3)
             commands::pos_session::get_current_pos_session,
             commands::pos_session::open_pos_session,
@@ -100,11 +124,20 @@ pub fn run() {
             // Comandos de Backup e Restauração Segura (Fase 5)
             commands::backup::create_backup,
             commands::backup::list_backups,
+            commands::backup::verify_backup_integrity,
             commands::backup::validate_and_restore_backup,
-            // Comandos de Sincronização Offline-First (Fase 5)
+            commands::backup::get_backup_settings,
+            commands::backup::save_backup_settings,
+            // Comandos de Sincronização Offline-First e Multi-Caixa (Fase 5 / Homologação)
+            commands::sync::get_sync_settings,
+            commands::sync::save_sync_settings,
             commands::sync::get_sync_status,
             commands::sync::enqueue_sync_item,
             commands::sync::process_sync_queue,
+            commands::sync::pull_remote_sync_events,
+            commands::sync::list_sync_conflicts,
+            commands::sync::resolve_sync_conflict,
+            commands::sync::retry_failed_sync,
             commands::sync::clear_completed_sync,
             // Comandos de Auditoria Avançada (Fase 6)
             commands::audit::list_audit_logs,

@@ -2,13 +2,13 @@ name: CI Pipeline — Konnexy PDV Core
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [ main, develop, feat/commercial-admin ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, feat/commercial-admin ]
 
 jobs:
   validate-frontend:
-    name: Frontend Quality & Tests
+    name: Desktop Frontend Quality & Tests
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,8 +31,38 @@ jobs:
       - name: Production Vite Build
         run: npm run build
 
+      - name: Validate White Label Installer Pipeline (Dry Run)
+        run: node scripts/build-branded.mjs --brand=brand.config.json --dry-run
+
+  validate-cloud:
+    name: Cloud Services (Admin, Gateway & Core)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install & Build Admin Panel
+        working-directory: apps/admin
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install Gateway Dependencies
+        working-directory: apps/gateway
+        run: npm ci
+
+      - name: Install Core Dependencies & Run Cloud Integration Tests
+        working-directory: apps/core
+        run: |
+          npm ci
+          node --test cloud.test.mjs
+
   validate-backend:
-    name: Rust Backend & SQLite Tests
+    name: Rust Backend, SQLite, Ed25519 & Windows Spooler Tests
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -52,11 +82,9 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Rust Check
-        run: |
-          cd src-tauri
-          cargo check
+        working-directory: src-tauri
+        run: cargo check
 
-      - name: Rust Unit Tests (SQLite in-memory & Migrations)
-        run: |
-          cd src-tauri
-          cargo test
+      - name: Rust Unit & Integration Tests
+        working-directory: src-tauri
+        run: cargo test

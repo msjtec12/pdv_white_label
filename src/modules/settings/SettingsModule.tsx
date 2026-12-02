@@ -8,6 +8,17 @@ import { fiscalService } from "../../core/fiscal/fiscalService";
 import { tefService } from "../../core/tef/tefService";
 import { detectDeviceContext, DeviceContext } from "../../core/mobile/touch";
 import {
+  listPrintersIpc,
+  loadHardwareConfig,
+  saveHardwareConfig,
+  testPrinterIpc,
+  triggerDrawerIpc,
+  PrinterInfo,
+} from "../../services/hardware";
+import { fetchSystemStatus } from "../../services/ipc";
+import { getSyncStatusIpc } from "../../services/sync";
+import { getLicenseStatusIpc } from "../../services/license";
+import {
   Check,
   Save,
   Palette,
@@ -17,6 +28,7 @@ import {
   Smartphone,
   ShieldCheck,
   Zap,
+  Activity,
 } from "lucide-react";
 
 type SettingsTab = "whitelabel" | "hardware" | "fiscal" | "tef" | "mobile";
@@ -36,10 +48,27 @@ export const SettingsModule: React.FC = () => {
   const [accentColor, setAccentColor] = useState(config?.theme.accentColor || "#0ea5e9");
   const [receiptFooter, setReceiptFooter] = useState(config?.receipt.footer || "");
 
-  // Hardware states
-  const [printerPaperWidth, setPrinterPaperWidth] = useState(80);
-  const [autoOpenDrawer, setAutoOpenDrawer] = useState(true);
-  const [autoCut, setAutoCut] = useState(true);
+  // Hardware states (persistidos em localStorage e integrados ao Windows Spooler)
+  const initialHw = loadHardwareConfig();
+  const [printers, setPrinters] = useState<PrinterInfo[]>([]);
+  const [selectedPrinter, setSelectedPrinter] = useState(initialHw.selectedPrinter);
+  const [printerPaperWidth, setPrinterPaperWidth] = useState<58 | 80>(initialHw.paperWidthMm);
+  const [autoOpenDrawer, setAutoOpenDrawer] = useState(initialHw.autoOpenDrawerOnCash);
+  const [autoCut, setAutoCut] = useState(initialHw.autoCut);
+  const [hwMessage, setHwMessage] = useState<string | null>(null);
+  const [hwError, setHwError] = useState<string | null>(null);
+  const [isTestingHw, setIsTestingHw] = useState(false);
+
+  // Diagnóstico de conexão e equipamentos (P1)
+  const [diagReport, setDiagReport] = useState<{
+    sqliteVersion: string;
+    os: string;
+    syncLabel: string;
+    licenseLabel: string;
+    printersCount: number;
+    checkedAt: string;
+  } | null>(null);
+  const [isRunningDiag, setIsRunningDiag] = useState(false);
 
   // Fiscal states
   const [fiscalEnabled, setFiscalEnabled] = useState(fiscalService.getConfig().enabled);
@@ -63,7 +92,75 @@ export const SettingsModule: React.FC = () => {
 
   useEffect(() => {
     setDeviceContext(detectDeviceContext());
+    listPrintersIpc()
+      .then((list) => {
+        setPrinters(list);
+        if (list.length > 0 && !list.some((p) => p.name === selectedPrinter)) {
+          const def = list.find((p) => p.is_default) || list[0];
+          setSelectedPrinter(def.name);
+        }
+      })
+      .catch(() => setPrinters([]));
   }, []);
+
+  const handleTestPrinter = async () => {
+    if (!selectedPrinter) return;
+    setIsTestingHw(true);
+    setHwError(null);
+    setHwMessage(null);
+    try {
+      await testPrinterIpc(selectedPrinter, printerPaperWidth);
+      setHwMessage(`Teste ESC/POS (${printerPaperWidth}mm) enviado para "${selectedPrinter}"!`);
+    } catch (err) {
+      setHwError(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao enviar teste de impressão");
+    } finally {
+      setIsTestingHw(false);
+    }
+  };
+
+  const handleTestDrawer = async () => {
+    if (!selectedPrinter) return;
+    setIsTestingHw(true);
+    setHwError(null);
+    setHwMessage(null);
+    try {
+      await triggerDrawerIpc(selectedPrinter);
+      setHwMessage(`Pulso de abertura de gaveta enviado via "${selectedPrinter}"!`);
+    } catch (err) {
+      setHwError(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao acionar gaveta");
+    } finally {
+      setIsTestingHw(false);
+    }
+  };
+
+  const handleRunDiagnostics = async () => {
+    setIsRunningDiag(true);
+    try {
+      const [sys, sync, lic, prns] = await Promise.all([
+        fetchSystemStatus().catch(() => null),
+        getSyncStatusIpc().catch(() => null),
+        getLicenseStatusIpc().catch(() => null),
+        listPrintersIpc().catch(() => [] as PrinterInfo[]),
+      ]);
+      setPrinters(prns);
+      setDiagReport({
+        sqliteVersion: sys ? `SQLite ${sys.sqlite_version} (OK)` : "Indisponível",
+        os: sys?.os || "desktop",
+        syncLabel: sync
+          ? sync.is_configured
+            ? sync.is_online
+              ? `Online (${sync.pending_count} pendente(s))`
+              : `Offline (${sync.pending_count} na fila local)`
+            : "Modo 100% Local (Nuvem opcional não configurada)"
+          : "Indisponível",
+        licenseLabel: lic ? `${lic.status} (${lic.policy_mode})` : "Sem verificação",
+        printersCount: prns.length,
+        checkedAt: new Date().toLocaleTimeString("pt-BR"),
+      });
+    } finally {
+      setIsRunningDiag(false);
+    }
+  };
 
   const presetPalettes = [
     { name: "Konnexy Blue", primary: "#0284c7", accent: "#0ea5e9" },
@@ -95,6 +192,13 @@ export const SettingsModule: React.FC = () => {
         primaryColor,
         accentColor,
         receiptFooter,
+      });
+
+      saveHardwareConfig({
+        selectedPrinter,
+        paperWidthMm: printerPaperWidth,
+        autoCut,
+        autoOpenDrawerOnCash: autoOpenDrawer,
       });
 
       // Salva configurações fiscais e TEF em memória gerenciada
@@ -330,61 +434,167 @@ export const SettingsModule: React.FC = () => {
           </>
         )}
 
-        {/* ABA 2: HARDWARE & IMPRESSÃO */}
+        {/* ABA 2: HARDWARE & IMPRESSÃO + DIAGNÓSTICO */}
         {activeTab === "hardware" && (
-          <Card title="Periféricos & Impressoras ESC/POS" subtitle="Integração nativa desktop Rust e comandos ESC/POS">
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              <div>
-                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block mb-1">
-                  Largura da Bobina Térmica:
-                </label>
-                <div className="flex gap-4">
-                  <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="paperWidth"
-                      value={80}
-                      checked={printerPaperWidth === 80}
-                      onChange={() => setPrinterPaperWidth(80)}
-                    />
-                    80 mm (Padrão Comercial - 48 colunas)
-                  </label>
-                  <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="paperWidth"
-                      value={58}
-                      checked={printerPaperWidth === 58}
-                      onChange={() => setPrinterPaperWidth(58)}
-                    />
-                    58 mm (Compacta - 32 colunas)
-                  </label>
+          <div className="flex flex-col gap-6">
+            <Card title="Periféricos & Impressoras ESC/POS" subtitle="Integração nativa Windows Spooler + comandos ESC/POS (58 mm e 80 mm)">
+              <div className="flex flex-col gap-5">
+                {hwMessage && (
+                  <div className="p-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs">
+                    {hwMessage}
+                  </div>
+                )}
+                {hwError && (
+                  <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs">
+                    {hwError}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                  <div className="flex flex-col gap-3">
+                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block">
+                      Impressora Térmica Selecionada (Windows Spooler):
+                    </label>
+                    <select
+                      value={selectedPrinter}
+                      onChange={(e) => setSelectedPrinter(e.target.value)}
+                      className="border border-slate-300 dark:border-slate-700 rounded-md px-3 py-2 text-sm bg-white dark:bg-slate-900"
+                    >
+                      {printers.length === 0 ? (
+                        <option value={selectedPrinter}>{selectedPrinter || "Nenhuma impressora detectada"}</option>
+                      ) : (
+                        printers.map((p) => (
+                          <option key={p.name} value={p.name}>
+                            {p.name} {p.is_default ? "(Padrão Windows)" : ""}
+                          </option>
+                        ))
+                      )}
+                    </select>
+
+                    <label className="text-xs font-semibold text-slate-700 dark:text-slate-300 block mt-1">
+                      Largura da Bobina Térmica:
+                    </label>
+                    <div className="flex gap-4">
+                      <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="paperWidth"
+                          value={80}
+                          checked={printerPaperWidth === 80}
+                          onChange={() => setPrinterPaperWidth(80)}
+                        />
+                        80 mm (48 colunas)
+                      </label>
+                      <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="paperWidth"
+                          value={58}
+                          checked={printerPaperWidth === 58}
+                          onChange={() => setPrinterPaperWidth(58)}
+                        />
+                        58 mm (32 colunas)
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-3 justify-between">
+                    <div className="flex flex-col gap-3">
+                      <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={autoCut}
+                          onChange={(e) => setAutoCut(e.target.checked)}
+                          className="rounded text-primary focus:ring-primary"
+                        />
+                        <span>Acionamento de Guilhotina Automática (Corte Parcial)</span>
+                      </label>
+
+                      <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={autoOpenDrawer}
+                          onChange={(e) => setAutoOpenDrawer(e.target.checked)}
+                          className="rounded text-primary focus:ring-primary"
+                        />
+                        <span>Abrir Gaveta de Dinheiro após Finalização de Venda</span>
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2 pt-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        isLoading={isTestingHw}
+                        onClick={handleTestPrinter}
+                        className="text-xs gap-1.5"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        Testar Impressão ESC/POS
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        isLoading={isTestingHw}
+                        onClick={handleTestDrawer}
+                        className="text-xs gap-1.5"
+                      >
+                        Abrir Gaveta (Teste)
+                      </Button>
+                    </div>
+                  </div>
                 </div>
               </div>
+            </Card>
 
-              <div className="flex flex-col gap-3">
-                <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={autoCut}
-                    onChange={(e) => setAutoCut(e.target.checked)}
-                    className="rounded text-primary focus:ring-primary"
-                  />
-                  <span>Acionamento de Guilhotina Automática (Corte Parcial)</span>
-                </label>
+            <Card
+              title="Diagnóstico de Conexão & Equipamentos"
+              subtitle="Verifica saúde do banco SQLite WAL, licença Ed25519, sincronização remota e impressoras instaladas"
+            >
+              <div className="flex flex-col gap-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-slate-500">
+                    {diagReport
+                      ? `Última verificação executada às ${diagReport.checkedAt}`
+                      : "Execute o diagnóstico para inspecionar o terminal em tempo real."}
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    isLoading={isRunningDiag}
+                    onClick={handleRunDiagnostics}
+                    className="text-xs gap-1.5"
+                  >
+                    <Activity className="w-3.5 h-3.5" />
+                    Executar Diagnóstico Agora
+                  </Button>
+                </div>
 
-                <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={autoOpenDrawer}
-                    onChange={(e) => setAutoOpenDrawer(e.target.checked)}
-                    className="rounded text-primary focus:ring-primary"
-                  />
-                  <span>Abrir Gaveta de Dinheiro após Finalização de Venda</span>
-                </label>
+                {diagReport && (
+                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+                    <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                      <div className="text-slate-400 font-semibold uppercase text-[10px]">Banco Local</div>
+                      <div className="font-bold text-slate-800 dark:text-slate-100 mt-1">{diagReport.sqliteVersion}</div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                      <div className="text-slate-400 font-semibold uppercase text-[10px]">Licença</div>
+                      <div className="font-bold text-slate-800 dark:text-slate-100 mt-1">{diagReport.licenseLabel}</div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                      <div className="text-slate-400 font-semibold uppercase text-[10px]">Sincronização</div>
+                      <div className="font-bold text-slate-800 dark:text-slate-100 mt-1">{diagReport.syncLabel}</div>
+                    </div>
+                    <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                      <div className="text-slate-400 font-semibold uppercase text-[10px]">Impressoras Detectadas</div>
+                      <div className="font-bold text-slate-800 dark:text-slate-100 mt-1">
+                        {diagReport.printersCount} dispositivo(s) ({diagReport.os})
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
-            </div>
-          </Card>
+            </Card>
+          </div>
         )}
 
         {/* ABA 3: FISCAL (NFC-e / SAT) */}

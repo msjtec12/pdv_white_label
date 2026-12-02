@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
 
+use crate::auth::session::SessionManager;
+use crate::commands::license::require_licensed_module_write;
 use crate::db::DatabaseManager;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -49,8 +51,10 @@ pub struct UpdateSupplierPayload {
 #[tauri::command]
 pub fn list_suppliers(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
     search: Option<String>,
 ) -> Result<Vec<Supplier>, String> {
+    session.require_authenticated()?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
 
     let query = match search {
@@ -125,8 +129,12 @@ pub fn list_suppliers(
 #[tauri::command]
 pub fn create_supplier(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: CreateSupplierPayload,
 ) -> Result<Supplier, String> {
+    session.require_permission("purchases.manage")?;
+    require_licensed_module_write(&db, &app_handle, "purchases")?;
     if payload.name.trim().is_empty() {
         return Err("A razão social ou nome do fornecedor é obrigatório".to_string());
     }
@@ -173,8 +181,12 @@ pub fn create_supplier(
 #[tauri::command]
 pub fn update_supplier(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     payload: UpdateSupplierPayload,
 ) -> Result<Supplier, String> {
+    session.require_permission("purchases.manage")?;
+    require_licensed_module_write(&db, &app_handle, "purchases")?;
     if payload.name.trim().is_empty() {
         return Err("O nome do fornecedor é obrigatório".to_string());
     }
@@ -234,8 +246,12 @@ pub fn update_supplier(
 #[tauri::command]
 pub fn delete_supplier(
     db: State<'_, DatabaseManager>,
+    session: State<'_, SessionManager>,
+    app_handle: tauri::AppHandle,
     supplier_id: String,
 ) -> Result<bool, String> {
+    session.require_permission("purchases.manage")?;
+    require_licensed_module_write(&db, &app_handle, "purchases")?;
     let conn = db.conn.lock().map_err(|e| e.to_string())?;
     let now = chrono::Local::now().to_rfc3339();
 
