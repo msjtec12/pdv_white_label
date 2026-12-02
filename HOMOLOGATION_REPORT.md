@@ -1,87 +1,76 @@
 # Relatório de Homologação Comercial — Konnexy PDV White Label
 
 - **Repositório:** `msjtec12/pdv_white_label`
-- **Branch homologada:** `feat/commercial-admin` *(sem merge automático na `main`)*
-- **Data da homologação:** 2026-11-30
-- **Arquitetura validada:** Desktop Tauri 2 + Rust + React 19 + TypeScript Strict + SQLite WAL (Offline-First) + Vercel Services (`admin`, `gateway`, `core`) + Neon PostgreSQL (`konnexy_pdv`).
+- **Branch homologada:** `feat/commercial-admin` *(sem merge automático na `main` e sem deploy automático em produção)*
+- **Data desta rodada de hardening:** 2026-12-02
+- **Arquitetura preservada:** Tauri 2 + Rust + React 19 + TypeScript Strict + SQLite WAL (Offline-First) + Vercel Services (`admin`, `gateway`, `core`) + Neon PostgreSQL (`konnexy_pdv`).
 
 ---
 
-## 1. Commits Registrados por Etapa (Branch `feat/commercial-admin`)
+## 1. Resumo das Correções P0, P1 e P2
 
-| Etapa | Commit | Escopo Implementado |
-|---|---|---|
-| **1, 2 e 3** | `6288035` | Painel administrativo comercial PT-BR (`apps/admin`), proxy completo no `apps/gateway` via `PDV_CORE_URL`, autenticação `scrypt` + sessão persistente + CSRF + rate limit duplo + auditoria + API de licenças/brand/sync (`apps/core`) + migration aditiva `003_commercial_homologation.sql`. |
-| **4** | `a3f0fd9` | Licenciamento offline assimétrico **Ed25519** (`ed25519-dalek` no Rust, `node:crypto` no Core), serialização canônica determinística, zero chave privada no aplicativo desktop e gerador CLI `scripts/generate-license-keypair.mjs`. |
-| **5** | `13f66a5` | Hardening do núcleo de vendas (`sales.rs` + Migration 4): preços e custos autoritativos do catálogo SQLite, aritmética de centavos inteiros, validação de fracionamento, descontos, pagamentos mistos, estoque de produto e variante, e estorno atômico completo no cancelamento. |
-| **6** | `435e455` | Impressão física nativa via **Windows Print Spooler (`winspool.drv`)** RAW (`EnumPrintersW`, `GetDefaultPrinterW`, `OpenPrinterW`, `StartDocPrinterW`, `WritePrinter`, `ClosePrinter`), ESC/POS 58 mm (32 cols) e 80 mm (48 cols), sanitização de acentuação PT-BR e zero floats monetários no recibo. |
-| **7** | `158ef6c` | Backup atômico parametrizado (`VACUUM INTO ?1`), verificação de integridade (`PRAGMA integrity_check` + tabelas obrigatórias + manifesto SHA-256), snapshot emergencial automático pré-restauração e restauração online segura sobre conexão ativa (`rusqlite::backup::Backup`). |
-| **8** | `62060a4` | Sincronização HTTP real autenticada por Bearer Token (`ureq` + TLS `rustls`) contra `/api/sync/events` e `/api/sync/status`, idempotência por UUID, preservação integral da fila local offline em quedas de rede e configuração persistente em `sync_settings`. |
-| **9** | `639bbab` | Pipeline comercial de instaladores personalizados EXE (NSIS) e MSI (WiX) em `scripts/build-branded.mjs`, exigência de chave pública Ed25519, geração de `SHA256SUMS.txt` e `release-manifest.json`, e restauração garantida em `finally` sem forks. |
-| **10 e 11** | `0376e0f` | Pipeline CI/CD multi-camada (`.github/workflows/ci.yml`), testes de integração Cloud (`apps/core/cloud.test.mjs`), atualização do `scripts/verify-production.js` e validação integral de todas as suítes. |
+### P0 — Segurança e Integridade (`0f2787c`)
+1. **Argon2id + Migração Transparente:** `src-tauri/src/auth/mod.rs` migrado para Argon2id v19 com salt aleatório individual (`OsRng`). Hashes legados `sha256$1000$...` são verificados em tempo constante e promovidos automaticamente para `$argon2id$` no primeiro login (`PASSWORD_UPGRADED_ARGON2ID`).
+2. **Assistente de Primeiro Acesso & Bloqueio de Credenciais Padrão:** Migration 7 (`app_security_state` + `users.must_change_password`), bloqueio backend de `admin / admin123` em instalações novas, remoção das credenciais pré-preenchidas em `LoginView.tsx` e novo `FirstAccessWizard.tsx`.
+3. **Sessão Autoritativa, RBAC e Validação IPC em Rust:** `SessionManager` gerenciado em Rust com bloqueio de terminal, throttling contra força bruta (5 falhas → 30s), anti-spoofing de `cashier_id`/`user_id`, validação de permissões (`users.manage`, `settings.manage`, `inventory.adjust`, `financial.manage`, `crm.manage`, `purchases.manage`, `pos.*`) em todos os comandos IPC e validação backend de permissão `pos.cancel_sale` no cancelamento de vendas.
+4. **Política Explícita de Licenciamento Ed25519:** Enforcement de módulos licenciados nos comandos mutantes Rust, janela explícita de **7 dias de tolerância offline (`grace_offline`)** após vencimento, modo `read_only_historical` após carência/revogação/adulteração e preservação absoluta de consultas históricas, relatórios, auditoria, backups e exportações.
 
----
+### P1 — Sincronização, Implantação e Distribuição Comercial (`bd06b4f`)
+1. **Windows DPAPI (`src-tauri/src/security/dpapi.rs`):** Criptografia nativa do `sync_token` via `crypt32.dll` (`CryptProtectData` / `CryptUnprotectData`), armazenado como `dpapi:<hex>` com migração transparente.
+2. **Worker de Sincronização em Segundo Plano:** Thread dedicada com conexão SQLite própria (`busy_timeout=5s` + WAL, zero trava na UI), lock de concorrência atômico (`SyncWorkerState` / `AtomicBool`), backoff exponencial (15s → 300s) com jitter (±20%) e execução combinada de push + pull multi-caixa + backup automático agendado.
+3. **Proteção contra Sobrescrita Silenciosa de Conflitos Financeiros:** Pull multi-caixa registra conflitos explícitos em `sync_conflicts` sempre que detectar venda com total/status divergente, preço local mais recente divergente ou saldo negativo por concorrência offline.
+4. **Indicadores Operacionais & Experiência de Implantação:** Indicadores em tempo real na `Navbar.tsx` e `SyncModule.tsx` (status online/offline, sincronizando, pendências, última sync, conflitos, DPAPI); importação CSV de produtos e estoque inicial (`import_products_csv` + modal em `ProductsModule.tsx`); configuração de backup automático com retenção (`backup_settings` + `BackupModule.tsx`); seleção real de impressoras Windows Spooler + teste ESC/POS + teste de gaveta + painel de diagnóstico de conexão e equipamentos em `SettingsModule.tsx`.
+5. **Distribuição Comercial (`scripts/build-branded.mjs`):** Validação de `brandId`/`identifier` exclusivo por cliente, isolamento garantido em `%APPDATA%\<identifier>\pdv_core.db`, preservação de dados durante upgrades e emissão de `SHA256SUMS.txt`, `release-manifest.json` e manifesto assinável `latest.json`.
 
-## 2. Resultados Comprovados (Evidências Automatizadas)
-
-Comando executado: `npm run verify:production` — **EXIT CODE 0 (100% APROVADO)**
-
-| Gate | Comando | Resultado Comprovado |
-|---|---|---|
-| **TypeScript Strict** | `npm run typecheck` (`tsc --noEmit`) | **0 erros** |
-| **Frontend Desktop (Vitest)** | `npm run test` | **39/39 testes aprovados** (10/10 arquivos: `money`, `validation`, `fiscal_tef`, `auth`, `products`, `pos_session`, `sales`, `hardware`, `phase4`, `phase5`) |
-| **Build Frontend Desktop** | `npm run build` | **1644 módulos** empacotados em `dist/` |
-| **Build Painel Admin** | `npm --prefix apps/admin run build` | Bundle de produção compilado (`apps/admin/dist/`) |
-| **Integração Cloud (Gateway -> Core)** | `node --test apps/core/cloud.test.mjs` | **2/2 suítes aprovadas**: assinatura/verificação/adulteração Ed25519 + fluxo HTTP real pelo Gateway (`PDV_CORE_URL`) cobrindo `/api/health`, CSRF `403`, login inválido `401` com auditoria, login `scrypt` + cookie `HttpOnly`, cadastro de empresa/instalação/token Bearer, emissão `.klic`, White Label, sincronização idempotente (aceite + replay duplicado) e logout |
-| **Pipeline White Label** | `node scripts/build-branded.mjs --brand=brand.config.json --dry-run` | Validação de schema, `identifier` e parâmetros concluída sem alterar arquivos |
-| **Rust Check** | `cargo check --manifest-path src-tauri/Cargo.toml` | **0 erros** |
-| **Rust Test Suite** | `cargo test --manifest-path src-tauri/Cargo.toml` | **16/16 testes aprovados** em 9 alvos: unit tests (`auth`, `hardware` ESC/POS), `backup_recovery_test`, `db_test` (Migration 1..4 + idempotência), `hardware_test` (Win32 `EnumPrintersW` e rejeição real de impressora inexistente), `phase4_test`, `phase5_test` (Ed25519 offline + anti-adulteração + máquina + expiração), `sales_integrity_test` (anti-adulteração de preço, variantes, fracionamento, pagamento misto, troco, cancelamento e rollback), `sync_http_test` (HTTP real Bearer + idempotência + preservação offline), `white_label_test` |
+### P2 — Performance e Qualidade (`bd06b4f`)
+1. **Lazy Loading de Módulos Secundários:** `React.lazy` + `Suspense` em `src/App.tsx` reduziu o bundle principal de **532 kB** para **383,82 kB** (gzip 108,80 kB), eliminando o alerta de chunk > 500 kB.
+2. **Eliminação de Consulta N+1:** `list_products` reescrito de `N+1` queries para 2 queries agrupadas em `HashMap`.
+3. **Índices Aditivos SQLite (Migration 8) e Neon (`cloud/migrations/004_performance_indexes.sql`):** Índices compostos para relatórios de vendas, itens, pagamentos, auditoria, catálogo ativo e pull multi-caixa.
+4. **Benchmark de Volume (`perf_volume_test.rs`):** Validado com **2.000 produtos + 500 vendas** (1.000 itens + 500 pagamentos), confirmando uso de índice composto via `EXPLAIN QUERY PLAN` e latências bem abaixo do limite interativo.
+5. **Classificação `npm audit`:** Vulnerabilidades documentadas por impacto real em [SECURITY.md](file:///c:/Users/massa/Desktop/pdv_white_label/SECURITY.md) sem aplicar `--force` cegamente.
 
 ---
 
-## 3. Verificação das Regras Obrigatórias
+## 2. Evidências Automatizadas Comprovadas
 
-- **Sem mocks simulando funcionalidades comerciais:** Removidos dados fictícios de impressoras, licenciamento simétrico com salt fixo e simulação de sincronização concluída.
-- **Zero exposição de credenciais ou chaves privadas:** `DATABASE_URL`, `ADMIN_PASSWORD_HASH` e `LICENSE_ED25519_PRIVATE_KEY` permanecem exclusivamente no servidor `apps/core` (Vercel). O aplicativo desktop recebe apenas `KONNEXY_LICENSE_PUBLIC_KEY_HEX` (chave pública de 32 bytes) em tempo de compilação.
-- **Banco Neon preservado:** Nenhuma recriação de banco; criada apenas migration aditiva `cloud/migrations/003_commercial_homologation.sql` (`ADD COLUMN IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`).
-- **Offline-first preservado:** Todas as operações de caixa continuam 100% no SQLite local com transações atômicas e `sync_queue` persistente.
-- **Compatibilidade de dados preservada:** Migration 4 do SQLite local é puramente aditiva (`ALTER TABLE ... ADD COLUMN` e `CREATE TABLE IF NOT EXISTS`).
-- **Branch `main` intacta:** Todo o trabalho foi registrado exclusivamente na branch `feat/commercial-admin`.
+Comando oficial: `npm run verify:production` — **EXIT CODE 0 (100% APROVADO)**. Detalhamento completo em [TEST_REPORT.md](file:///c:/Users/massa/Desktop/pdv_white_label/TEST_REPORT.md).
 
----
-
-## 4. Pendências Operacionais de Infraestrutura (Pré-Go-Live)
-
-Antes de liberar em produção para clientes finais e fazer merge na `main`, o operador comercial deve concluir:
-
-1. **Aplicar Migration Aditiva no Neon (`konnexy_pdv`):**
-   - Executar `cloud/migrations/003_commercial_homologation.sql` no banco Neon existente (sem dropar tabelas existentes).
-2. **Configurar Variáveis de Ambiente no Serviço `core` na Vercel:**
-   - Gerar par de chaves Ed25519 e hash de senha com `node scripts/generate-license-keypair.mjs --admin-password="..."`.
-   - Configurar `LICENSE_ED25519_PRIVATE_KEY`, `ADMIN_EMAIL`, `ADMIN_PASSWORD_HASH` e confirmar `DATABASE_URL` no projeto `core` na Vercel.
-3. **Homologação do Deploy Preview na Vercel (`feat/commercial-admin`):**
-   - Validar `/api/health`, login no painel `admin`, criação de empresa/instalação, emissão de `.klic`, salvamento de `brand_configs` e recepção real de `/api/sync/events` no Neon em ambiente de Preview.
-4. **Compilação Comercial Assinada dos Instaladores:**
-   - Executar `node scripts/build-branded.mjs --brand=<cliente.json> --public-key=<KONNEXY_LICENSE_PUBLIC_KEY_HEX>` para gerar o par `.exe` + `.msi` com a chave pública Ed25519 comercial embutida.
-   - *(Opcional recomendado para Windows SmartScreen)* Assinar os binários `.exe`/`.msi` com certificado Code Signing EV/OV antes da distribuição em massa.
-5. **Segurança de Sessão / Dependências:**
-   - Avaliar `npm audit` da raiz (4 vulnerabilidades reportadas em devDependencies) antes do fechamento de release.
+- **TypeScript Strict (`tsc --noEmit`):** 0 erros.
+- **Vitest:** 40/40 testes aprovados (10/10 arquivos).
+- **Desktop Vite Build:** 1.645 módulos; bundle inicial `383.82 kB` + 13 chunks lazy-loaded.
+- **Admin Vite Build:** `40.86 kB` compilado sem erros.
+- **Cloud E2E (`apps/core/cloud.test.mjs`):** 2/2 suítes aprovadas (inclui isolamento multi-tenant Empresa A vs Empresa B).
+- **Rust Check & Test (`cargo test`):** **28/28 testes aprovados** em 12 alvos (inclui `security_p0_test`, `sync_p1_test`, `perf_volume_test`, `security::dpapi::tests`).
+- **Build White Label EXE + MSI (com chave pública Ed25519 embutida):**
+  - `Konnexy PDV Core_0.1.0_x64_en-US.msi` (9,09 MiB) — SHA-256: `189cc9932ae3569eb8af76155ab039cb6d594b3bc5189fb91d2137d3b4127a69`
+  - `Konnexy PDV Core_0.1.0_x64-setup.exe` (6,27 MiB) — SHA-256: `7cb648eaedc4e515724001ec16dd2a9af9695954701abbceefe1402a22c9fc13`
 
 ---
 
-## 5. Testes Obrigatórios que Dependem de Equipamento Físico
+## 3. Checklist Obrigatório de Homologação Física (Bancada Real)
 
-Os itens abaixo foram validados em nível de código, protocolo ESC/POS e API Win32 Spooler, mas **não podem ser declarados homologados fisicamente sem bancada real**:
+> **IMPORTANTE:** Nenhum item abaixo foi declarado aprovado sem equipamento físico real. Todos devem ser validados em bancada comercial antes do Go-Live em produção.
 
-1. **Impressora Térmica 80 mm (USB / Serial via Windows Spooler):**
-   - Testar alinhamento real de 48 colunas, acentuação sanitizada, corte parcial/total de guilhotina (`GS V 0`) e impressão contínua sem abertura de janela de navegador (ex.: Epson TM-T20X, Bematech MP-4200 TH, Elgin i8/i9).
-2. **Impressora Térmica 58 mm:**
-   - Testar alinhamento real de 32 colunas, quebra de nomes longos de produtos e densidade de impressão.
-3. **Gaveta de Dinheiro RJ11:**
-   - Confirmar disparo físico do solenoide pelo pulso `ESC p 0 25 250` acoplado à impressora térmica durante finalização em dinheiro e comando manual.
-4. **Leitor de Código de Barras USB (HID Keyboard Wedge):**
-   - Validar leitura rápida EAN-13 / EAN-8 / SKU diretamente no foco da tela do PDV sem perda de dígitos.
-5. **Instalação Limpa e Upgrade em Windows 10 e Windows 11:**
-   - Executar o `.msi` e o `-setup.exe` em máquina limpa, criar vendas, aplicar um upgrade de versão e comprovar preservação integral do SQLite em `%APPDATA%` e funcionamento após queda real de energia/rede.
-6. **Emissão Fiscal (NFC-e / SAT) e TEF Pinpad:**
-   - Permanecem reservados como módulos/interfaces desacopladas conforme escopo arquitetural; exigem homologação jurídica, certificado digital A1/A3 e Pinpad físico homologado antes da ativação em produção.
+| # | Cenário de Bancada Real | Critério de Aceite | Status |
+|---|---|---|---|
+| 1 | **Windows 10 (x64)** | Instalação limpa via `.exe` e `.msi`, conclusão do Assistente de Primeiro Acesso, abertura/fechamento de caixa e persistência em `%APPDATA%\<identifier>`. | [ ] Pendente bancada física |
+| 2 | **Windows 11 (x64)** | Instalação limpa via `.exe` e `.msi`, comportamento SmartScreen documentado, DPAPI protegendo `sync_token` após reinício do Windows. | [ ] Pendente bancada física |
+| 3 | **Impressora Térmica 58 mm** | Teste ESC/POS em 32 colunas, acentuação PT-BR sanitizada, quebra correta de nomes longos de produtos e cupom de venda real. | [ ] Pendente equipamento real |
+| 4 | **Impressora Térmica 80 mm** | Teste ESC/POS em 48 colunas, corte parcial de guilhotina (`GS V 0`), impressão direta via Windows Spooler sem pop-up de navegador. | [ ] Pendente equipamento real |
+| 5 | **Leitor de Código de Barras USB (HID)** | Bipagem rápida sequencial de EAN-13 / EAN-8 / SKU no campo do PDV sem perda de dígitos nem foco perdido. | [ ] Pendente equipamento real |
+| 6 | **Gaveta de Dinheiro (RJ11)** | Abertura física do solenoide pelo comando `ESC p 0 25 250` na finalização em dinheiro e no botão de teste em Configurações. | [ ] Pendente equipamento real |
+| 7 | **Queda de Conexão (Internet)** | Desconectar cabo/Wi-Fi durante vendas intensas; confirmar zero lentidão no PDV, acúmulo em `sync_queue` e envio automático pelo worker ao reconectar (backoff+jitter). | [ ] Pendente bancada física |
+| 8 | **Interrupção Durante uma Venda** | Encerrar o processo abruptamente no meio da montagem/finalização de venda; reabrir o PDV e validar integridade SQLite WAL (`PRAGMA integrity_check = ok`) sem meia-transação. | [ ] Pendente bancada física |
+| 9 | **Reinicialização Inesperada (Queda de Energia)** | Simular desligamento abrupto em máquina de teste; reabrir o sistema, validar recuperação automática do WAL e consistência do saldo de caixa e estoque. | [ ] Pendente bancada física |
+| 10 | **Backup e Restauração Completa** | Gerar snapshot manual e automático, verificar SHA-256, excluir/alterar registros de teste, restaurar snapshot validado e comprovar recuperação integral + criação do snapshot `pre_restore_*`. | [ ] Pendente bancada física |
+| 11 | **Atualização de Versão (Upgrade)** | Instalar versão `0.1.0`, registrar produtos e vendas, instalar pacote superior sobre o mesmo `identifier` e confirmar 100% de preservação do SQLite, licença `.klic` e configurações. | [ ] Pendente bancada física |
+| 12 | **Operação com Dois Terminais (Multi-Caixa)** | Configurar Caixa 01 e Caixa 02 na mesma empresa (Modo Multi-Caixa ativo); vender no Caixa 01, validar sincronização de catálogo/delta de estoque no Caixa 02 e revisar conflito simulado offline em `sync_conflicts`. | [ ] Pendente bancada física |
+
+---
+
+## 4. Riscos Residuais Conhecidos
+
+1. **Assinatura de Código Windows (Authenticode):** Sem certificado Code Signing pago (OV/EV), o Windows SmartScreen exibirá aviso de editor desconhecido na primeira execução do `.exe`/`.msi`. Fluxo de verificação SHA-256 e requisitos de certificação documentados em [INSTALLATION_GUIDE.md](file:///c:/Users/massa/Desktop/pdv_white_label/INSTALLATION_GUIDE.md).
+2. **NFC-e e TEF Pinpad:** Explicitamente fora de escopo desta etapa (interfaces desacopladas preservadas sem simulação de emissão fiscal real).
+3. **Migration `004_performance_indexes.sql` no Neon:** Aditiva e pronta em repositório; aguarda janela aprovada de manutenção para aplicação no banco Neon de produção.
+4. **Atualizações maiores de dependências (`zod` v4 e `vitest` v4):** Classificadas como baixo/nulo risco em produção em [SECURITY.md](file:///c:/Users/massa/Desktop/pdv_white_label/SECURITY.md); agendadas para janela dedicada de manutenção sem `--force`.
