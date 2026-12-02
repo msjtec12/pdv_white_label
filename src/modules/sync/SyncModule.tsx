@@ -417,7 +417,7 @@ export const SyncModule: React.FC = () => {
               value={apiUrl}
               onChange={(e) => setApiUrl(e.target.value)}
               placeholder="https://pdv-white-label.vercel.app"
-              className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+              className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 text-xs"
             />
           </div>
 
@@ -430,7 +430,7 @@ export const SyncModule: React.FC = () => {
               value={installationId}
               onChange={(e) => setInstallationId(e.target.value)}
               placeholder="UUID da instalação"
-              className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono"
+              className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 text-xs font-mono"
             />
           </div>
 
@@ -443,7 +443,7 @@ export const SyncModule: React.FC = () => {
               value={syncToken}
               onChange={(e) => setSyncToken(e.target.value)}
               placeholder="knx_sync_..."
-              className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono"
+              className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 text-xs font-mono"
             />
           </div>
 

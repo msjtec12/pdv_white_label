@@ -458,7 +458,7 @@ export const SettingsModule: React.FC = () => {
                     <select
                       value={selectedPrinter}
                       onChange={(e) => setSelectedPrinter(e.target.value)}
-                      className="border border-slate-300 dark:border-slate-700 rounded-md px-3 py-2 text-sm bg-white dark:bg-slate-900"
+                      className="border border-slate-300 dark:border-slate-700 rounded-md px-3 py-2 text-sm bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
                     >
                       {printers.length === 0 ? (
                         <option value={selectedPrinter}>{selectedPrinter || "Nenhuma impressora detectada"}</option>

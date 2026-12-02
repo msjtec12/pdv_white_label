@@ -246,7 +246,7 @@ export const BackupModule: React.FC = () => {
               max={720}
               value={intervalHours}
               onChange={(e) => setIntervalHours(Number(e.target.value))}
-              className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+              className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 text-xs"
             />
           </div>
           <div className="flex flex-col gap-1">
@@ -257,7 +257,7 @@ export const BackupModule: React.FC = () => {
               max={365}
               value={retentionCount}
               onChange={(e) => setRetentionCount(Number(e.target.value))}
-              className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+              className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 text-xs"
             />
           </div>
           <div className="flex flex-col gap-1">
@@ -267,7 +267,7 @@ export const BackupModule: React.FC = () => {
               value={customDir}
               onChange={(e) => setCustomDir(e.target.value)}
               placeholder="Padrão: %APPDATA%\...\backups"
-              className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+              className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 text-xs"
             />
           </div>
           <Button type="submit" isLoading={isSavingSchedule} className="text-xs font-bold">
