@@ -34,7 +34,7 @@ export const LicenseModule: React.FC = () => {
       setLicenseInfo(info);
       setMachineId(mId);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Erro ao carregar dados de licença");
+      setError(typeof err === "string" ? err : err instanceof Error ? err.message : "Erro ao carregar dados de licença");
     }
   };
 
@@ -60,7 +60,7 @@ export const LicenseModule: React.FC = () => {
       setFeedback("Licença criptográfica instalada e ativada com sucesso!");
       setTimeout(() => setFeedback(null), 4000);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Falha na validação da assinatura da licença");
+      setError(typeof err === "string" ? err : err instanceof Error ? err.message : "Falha na validação da assinatura da licença");
     }
   };
 
