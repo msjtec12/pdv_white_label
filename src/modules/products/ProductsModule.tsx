@@ -12,7 +12,8 @@ import {
   Trash2,
   Pencil,
   AlertTriangle,
-  Upload
+  Upload,
+  Tag
 } from "lucide-react";
 import { Card } from "../../design-system/components/Card";
 import { Button } from "../../design-system/components/Button";
@@ -31,6 +32,7 @@ import {
   updateVariantIpc,
   deleteVariantIpc,
   listCategoriesIpc,
+  createCategoryIpc,
   importProductsCsvIpc,
   CsvImportSummary
 } from "../../services/products";
@@ -90,6 +92,40 @@ export const ProductsModule: React.FC = () => {
   );
   const [csvResult, setCsvResult] = useState<CsvImportSummary | null>(null);
   const [isImportingCsv, setIsImportingCsv] = useState(false);
+
+  // Modal Nova Categoria
+  const [showCategoryModal, setShowCategoryModal] = useState(false);
+  const [newCategoryName, setNewCategoryName] = useState("");
+  const [newCategoryColor, setNewCategoryColor] = useState("#0284c7");
+  const [isSavingCategory, setIsSavingCategory] = useState(false);
+
+  const handleCreateCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newCategoryName.trim();
+    if (!trimmed) return;
+    setIsSavingCategory(true);
+    setErrorMsg(null);
+    try {
+      const created = await createCategoryIpc(trimmed, newCategoryColor);
+      await loadAll();
+      // Se o modal de produto estiver aberto, seleciona automaticamente a categoria recém-criada
+      setCategoryId(created.id);
+      setNewCategoryName("");
+      setShowCategoryModal(false);
+      setFeedback(`Categoria '${created.name}' cadastrada com sucesso!`);
+      setTimeout(() => setFeedback(null), 3500);
+    } catch (err: unknown) {
+      setErrorMsg(
+        typeof err === "string"
+          ? err
+          : err instanceof Error
+          ? err.message
+          : "Erro ao cadastrar categoria"
+      );
+    } finally {
+      setIsSavingCategory(false);
+    }
+  };
 
   const handleCsvFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -344,7 +380,19 @@ export const ProductsModule: React.FC = () => {
             Cadastro de itens simples, variantes de atributos, códigos EAN/SKU e produtos por peso para balança.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => {
+              setNewCategoryName("");
+              setErrorMsg(null);
+              setShowCategoryModal(true);
+            }}
+            className="gap-2"
+          >
+            <Tag className="w-4 h-4" /> Nova Categoria
+          </Button>
           <Button
             type="button"
             variant="outline"
@@ -564,9 +612,21 @@ export const ProductsModule: React.FC = () => {
               </div>
 
               <div className="flex flex-col gap-1.5">
-                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Categoria
-                </label>
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    Categoria
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewCategoryName("");
+                      setShowCategoryModal(true);
+                    }}
+                    className="text-[11px] font-semibold text-[var(--primary)] hover:underline cursor-pointer"
+                  >
+                    + Nova categoria
+                  </button>
+                </div>
                 <select
                   value={categoryId}
                   onChange={(e) => setCategoryId(e.target.value)}
@@ -837,6 +897,80 @@ export const ProductsModule: React.FC = () => {
                 </Button>
                 <Button type="submit" isLoading={isImportingCsv}>
                   Importar Catálogo CSV
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Cadastro de Categorias */}
+      {showCategoryModal && (
+        <div className="fixed inset-0 z-[60] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl max-w-md w-full p-6 flex flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <h3 className="font-bold text-lg text-slate-800 dark:text-slate-100 flex items-center gap-2">
+                <Tag className="w-5 h-5 text-[var(--primary)]" />
+                Cadastrar Categoria
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowCategoryModal(false)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer font-bold"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateCategory} className="flex flex-col gap-4">
+              <Input
+                label="Nome da Categoria *"
+                value={newCategoryName}
+                onChange={(e) => setNewCategoryName(e.target.value)}
+                placeholder="Ex: Bebidas, Padaria, Hortifrúti..."
+                required
+                autoFocus
+              />
+
+              <div className="flex flex-col gap-1.5">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Cor da Etiqueta (opcional)
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="color"
+                    value={newCategoryColor}
+                    onChange={(e) => setNewCategoryColor(e.target.value)}
+                    className="h-9 w-12 rounded cursor-pointer border border-slate-300 dark:border-slate-700 bg-transparent"
+                  />
+                  <span className="text-xs font-mono text-slate-500">{newCategoryColor}</span>
+                </div>
+              </div>
+
+              {categories.length > 0 && (
+                <div className="flex flex-col gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <span className="text-[11px] font-semibold text-slate-400 uppercase">
+                    Categorias cadastradas ({categories.length})
+                  </span>
+                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                    {categories.map((c) => (
+                      <span
+                        key={c.id}
+                        className="px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700"
+                      >
+                        {c.name}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <Button type="button" variant="outline" onClick={() => setShowCategoryModal(false)}>
+                  Cancelar
+                </Button>
+                <Button type="submit" isLoading={isSavingCategory}>
+                  Salvar Categoria
                 </Button>
               </div>
             </form>

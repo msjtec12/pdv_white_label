@@ -226,12 +226,12 @@ export async function listCategoriesIpc(): Promise<CategoryItem[]> {
   return mockCategories;
 }
 
-export async function createCategoryIpc(name: String, colorHex?: string): Promise<CategoryItem> {
+export async function createCategoryIpc(name: string, colorHex?: string): Promise<CategoryItem> {
   if (isTauriEnv()) {
     const { invoke } = await import("@tauri-apps/api/core");
     return await invoke<CategoryItem>("create_category", { name, colorHex });
   }
-  const newCat = { id: `cat-${Date.now()}`, name: name as string, color_hex: colorHex };
+  const newCat = { id: `cat-${Date.now()}`, name, color_hex: colorHex };
   mockCategories.push(newCat);
   return newCat;
 }
